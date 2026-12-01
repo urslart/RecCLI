@@ -41,11 +41,14 @@ class Config:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Config":
         """Create a Config instance from a dictionary with validation."""
+        if not isinstance(data, dict):
+            data = {}
         fps = data.get("fps", DEFAULT_FPS)
-        if fps not in VALID_FPS_OPTIONS:
+        if type(fps) is not int or fps not in VALID_FPS_OPTIONS:
             fps = DEFAULT_FPS
 
-        quality = data.get("quality", DEFAULT_QUALITY).lower()
+        quality = data.get("quality", DEFAULT_QUALITY)
+        quality = quality.lower() if isinstance(quality, str) else DEFAULT_QUALITY
         if quality not in VALID_QUALITY_OPTIONS:
             quality = DEFAULT_QUALITY
 
@@ -54,7 +57,7 @@ class Config:
             output_folder = DEFAULT_OUTPUT
 
         countdown = data.get("countdown", DEFAULT_COUNTDOWN)
-        if not isinstance(countdown, int) or countdown < 0 or countdown > 10:
+        if type(countdown) is not int or countdown < 0 or countdown > 10:
             countdown = DEFAULT_COUNTDOWN
 
         filename_format = data.get("filename_format", DEFAULT_FILENAME_FORMAT)
@@ -101,7 +104,7 @@ def load_config() -> Config:
             data = json.load(f)
         config = Config.from_dict(data)
         return config
-    except (json.JSONDecodeError, TypeError, ValueError):
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
         # Invalid config file — reset to defaults
         config = Config()
         save_config(config)

@@ -77,6 +77,28 @@ reccli
 When running directly from a clone without installing the command, use
 `python3 main.py` from the project folder.
 
+For scripts, pass a recording mode to skip the menu. For example, record the
+screen with system audio for 30 seconds:
+
+```bash
+reccli --screen --audio --duration 30
+```
+
+Other examples:
+
+```bash
+reccli --screen --region 100,100,800,600
+reccli --audio --duration 60
+reccli --microphone
+reccli --screen --microphone --no-menu
+```
+
+`--audio` records system audio; `--microphone` records the mic. Combine them
+with `--screen` for video, or use either audio option by itself for audio-only
+recording. A timed recording stops automatically; without `--duration`, press
+Ctrl+C to stop. Region coordinates are relative to the primary monitor on X11
+and use the compositor's screen coordinates with `wf-recorder` on Wayland.
+
 The application will display a menu:
 
 ```

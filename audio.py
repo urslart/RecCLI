@@ -149,18 +149,18 @@ class AudioRecorder:
         self, indata: np.ndarray, frames: int, time_info: any, status: any
     ) -> None:
         """Callback for system audio capture."""
-        if self._is_paused:
-            return
         with self._lock:
+            if self._is_paused:
+                return
             self._frames.append(indata.copy())
 
     def _mic_callback(
         self, indata: np.ndarray, frames: int, time_info: any, status: any
     ) -> None:
         """Callback for microphone capture."""
-        if self._is_paused:
-            return
         with self._lock:
+            if self._is_paused:
+                return
             # If recording both, mic frames are stored separately for mixing
             if self.record_system:
                 self._mic_frames.append(indata.copy())
@@ -273,10 +273,12 @@ class AudioRecorder:
 
     def pause(self) -> None:
         """Toggle pause state."""
-        self._is_paused = not self._is_paused
+        with self._lock:
+            self._is_paused = not self._is_paused
+            is_paused = self._is_paused
         if self._pw_process and self._pw_process.poll() is None:
             try:
-                os.kill(self._pw_process.pid, signal.SIGSTOP if self._is_paused else signal.SIGCONT)
+                os.kill(self._pw_process.pid, signal.SIGSTOP if is_paused else signal.SIGCONT)
             except OSError:
                 pass
 

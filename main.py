@@ -12,8 +12,11 @@ Requirements:
 """
 
 import sys
+import argparse
+import math
 
 from rich.console import Console
+from utils import parse_region
 
 console = Console()
 
@@ -27,10 +30,33 @@ def main() -> None:
         )
         sys.exit(1)
 
-    # Import and run the menu
+    parser = argparse.ArgumentParser(description="Record screen and audio from Linux.")
+    parser.add_argument("--no-menu", action="store_true", help="Run a recording directly")
+    parser.add_argument("--screen", action="store_true", help="Record the screen")
+    parser.add_argument("--audio", action="store_true", help="Record system audio")
+    parser.add_argument("--microphone", action="store_true", help="Record microphone audio")
+    parser.add_argument("--duration", type=float, help="Stop after this many seconds")
+    parser.add_argument("--region", type=parse_region, metavar="X,Y,W,H", help="Capture a screen region")
+    args = parser.parse_args()
+    direct = args.no_menu or args.screen or args.audio or args.microphone or args.duration is not None or args.region
+    if direct:
+        if not (args.screen or args.audio or args.microphone):
+            parser.error("choose at least one of --screen, --audio, or --microphone")
+        if args.region and not args.screen:
+            parser.error("--region requires --screen")
+        if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
+            parser.error("--duration must be a positive number of seconds")
+
+    # Import and run the menu or direct capture.
     try:
-        from menu import run
-        run()
+        if direct:
+            from config import load_config
+            from menu import run_cli_recording
+            run_cli_recording(load_config(), screen=args.screen, record_system=args.audio,
+                              record_mic=args.microphone, duration=args.duration, region=args.region)
+        else:
+            from menu import run
+            run()
     except ImportError as e:
         console.print(
             f"[red]Missing dependency: {e}[/red]\n"

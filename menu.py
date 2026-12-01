@@ -97,20 +97,6 @@ def countdown_timer(seconds: int) -> None:
         time.sleep(1)
 
 
-def recording_screen(
-    output_path: str,
-    is_video: bool = True,
-) -> tuple[bool, bool]:
-    """Display the live recording status screen.
-
-    Handles keyboard input for Pause (P) and Stop (S).
-    Returns (should_pause, should_stop) — but this function is called
-    in a loop from the recording handler.
-    """
-    # This is handled within the recording flow directly
-    pass
-
-
 def handle_screen_recording(config: Config) -> None:
     """Handle the screen recording flow."""
     clear_screen()
@@ -202,6 +188,8 @@ def _live_recording_loop(
     recorder: ScreenRecorder,
     output_path: str,
     is_video: bool = True,
+    duration: Optional[float] = None,
+    interactive: bool = True,
 ) -> None:
     """Display live recording status and handle P/S key input."""
     clear_screen()
@@ -211,6 +199,9 @@ def _live_recording_loop(
             # Build status display
             elapsed = recorder.elapsed_time
             paused = recorder.is_paused
+            if duration is not None and elapsed >= duration:
+                _show_save_result(recorder.stop(), output_path, interactive)
+                return
 
             # Check file size
             file_size = 0
@@ -241,7 +232,7 @@ def _live_recording_loop(
                 f"  [dim]{output_path}[/dim]\n"
                 "\n"
                 "[dim]─────────────────────────────[/dim]\n"
-                "  [cyan]P[/cyan] = Pause    [cyan]S[/cyan] = Stop\n"
+                + ("  [cyan]P[/cyan] = Pause    [cyan]S[/cyan] = Stop\n" if interactive else "  Ctrl+C = Stop\n")
             )
 
             clear_screen()
@@ -251,25 +242,29 @@ def _live_recording_loop(
             start_wait = time.time()
             while time.time() - start_wait < 0.5:
                 key = read_key(0.05)
+                if not interactive:
+                    continue
                 if key == "p":
                     recorder.pause()
                 elif key == "s":
                     clear_screen()
                     console.print("[cyan]Stopping and saving...[/cyan]")
                     final_path = recorder.stop()
-                    _show_save_result(final_path, output_path)
+                    _show_save_result(final_path, output_path, interactive)
                     return
 
     except KeyboardInterrupt:
         clear_screen()
         console.print("[cyan]Stopping and saving...[/cyan]")
         final_path = recorder.stop()
-        _show_save_result(final_path, output_path)
+        _show_save_result(final_path, output_path, interactive)
 
 
 def _live_audio_loop(
     audio_rec: AudioRecorder,
     output_path: str,
+    duration: Optional[float] = None,
+    interactive: bool = True,
 ) -> None:
     """Display live audio recording status and handle P/S key input."""
     clear_screen()
@@ -285,6 +280,9 @@ def _live_audio_loop(
                 elapsed = pause_start - start_time - pause_offset
             else:
                 elapsed = time.time() - start_time - pause_offset
+            if duration is not None and elapsed >= duration:
+                _show_save_result(audio_rec.stop(), output_path, interactive)
+                return
 
             status_icon = "[bold yellow]⏸  Paused[/bold yellow]" if paused else "[bold red]●  Recording[/bold red]"
 
@@ -298,7 +296,7 @@ def _live_audio_loop(
                 f"  [dim]{output_path}[/dim]\n"
                 "\n"
                 "[dim]─────────────────────────────[/dim]\n"
-                "  [cyan]P[/cyan] = Pause    [cyan]S[/cyan] = Stop\n"
+                + ("  [cyan]P[/cyan] = Pause    [cyan]S[/cyan] = Stop\n" if interactive else "  Ctrl+C = Stop\n")
             )
 
             clear_screen()
@@ -308,6 +306,8 @@ def _live_audio_loop(
             start_wait = time.time()
             while time.time() - start_wait < 0.5:
                 key = read_key(0.05)
+                if not interactive:
+                    continue
                 if key == "p":
                     if not paused:
                         pause_start = time.time()
@@ -318,24 +318,29 @@ def _live_audio_loop(
                     clear_screen()
                     console.print("[cyan]Stopping and saving...[/cyan]")
                     final_path = audio_rec.stop()
-                    _show_save_result(final_path, output_path)
+                    _show_save_result(final_path, output_path, interactive)
                     return
 
     except KeyboardInterrupt:
         clear_screen()
         console.print("[cyan]Stopping and saving...[/cyan]")
         final_path = audio_rec.stop()
-        _show_save_result(final_path, output_path)
+        _show_save_result(final_path, output_path, interactive)
 
 
 def _show_save_result(
     final_path: Optional[str],
     expected_path: str,
+    interactive: bool = True,
 ) -> None:
     """Display the post-recording result screen."""
     clear_screen()
 
     actual_path = final_path or expected_path
+
+    if not interactive:
+        console.print(f"[green]Recording saved:[/green] {actual_path}")
+        return
 
     if final_path and Path(final_path).is_file():
         actual_path = _prompt_recording_name(Path(final_path))
@@ -450,3 +455,30 @@ def run() -> None:
             console.print(f"\n[red]Unexpected error: {e}[/red]")
             console.print("[yellow]Returning to main menu...[/yellow]")
             time.sleep(2)
+
+
+def run_cli_recording(
+    config: Config,
+    *,
+    screen: bool,
+    record_system: bool,
+    record_mic: bool,
+    duration: Optional[float],
+    region: Optional[tuple[int, int, int, int]],
+) -> None:
+    """Run one recording without the menu for scripts and terminal use."""
+    ensure_output_folder(config.output_folder)
+    extension = "mp4" if screen else "mp3"
+    output_path = str(Path(config.output_folder) / generate_filename(config.filename_format, extension))
+    if screen:
+        recorder = ScreenRecorder(config, output_path, record_system, record_mic, region)
+        console.print("[cyan]Initializing...[/cyan]")
+        if not recorder.initialize() or not recorder.start():
+            raise RuntimeError("Could not initialize or start screen recording")
+        _live_recording_loop(recorder, output_path, duration=duration, interactive=False)
+    else:
+        recorder = AudioRecorder(output_path, record_system, record_mic)
+        console.print("[cyan]Initializing audio...[/cyan]")
+        if not recorder.initialize() or not recorder.start():
+            raise RuntimeError("Could not initialize or start audio recording")
+        _live_audio_loop(recorder, output_path, duration=duration, interactive=False)

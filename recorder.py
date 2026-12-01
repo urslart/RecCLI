@@ -27,6 +27,7 @@ from config import Config
 from utils import get_quality_crf, get_quality_preset
 
 console = Console()
+MAX_FRAMES_PER_CAPTURE = 4
 
 
 class ScreenRecorder:
@@ -38,11 +39,14 @@ class ScreenRecorder:
         output_path: str,
         record_system_audio: bool = False,
         record_mic: bool = False,
+        region: Optional[tuple[int, int, int, int]] = None,
     ) -> None:
         self.config = config
         self.output_path = output_path
         self.record_system_audio = record_system_audio
         self.record_mic = record_mic
+        self.region = region
+        self._capture_monitor: Optional[dict[str, int]] = None
 
         self._is_recording = False
         self._is_paused = False
@@ -55,6 +59,7 @@ class ScreenRecorder:
         self._lock = threading.Lock()
         self._capture_start_time: float = 0.0
         self._frames_written: int = 0
+        self._warned_frame_backlog = False
         self._video_only_path: str = output_path
         self._wayland_process: Optional[subprocess.Popen] = None
         self._wayland_capture = bool(os.environ.get("WAYLAND_DISPLAY"))
@@ -124,6 +129,17 @@ class ScreenRecorder:
         try:
             with mss.mss() as sct:
                 monitor = sct.monitors[1]
+                if self.region:
+                    x, y, width, height = self.region
+                    if x + width > monitor["width"] or y + height > monitor["height"]:
+                        console.print("[red]Capture region extends beyond the primary monitor.[/red]")
+                        return False
+                    self._capture_monitor = {
+                        "left": monitor["left"] + x,
+                        "top": monitor["top"] + y,
+                        "width": width,
+                        "height": height,
+                    }
                 if monitor["width"] <= 0 or monitor["height"] <= 0:
                     console.print("[red]Invalid monitor dimensions.[/red]")
                     return False
@@ -150,6 +166,9 @@ class ScreenRecorder:
                 # real-time 1080p recording, especially at 60 fps.
                 "-p", "preset=ultrafast",
             ]
+            if self.region:
+                x, y, width, height = self.region
+                cmd.extend(["-g", f"{x},{y} {width}x{height}"])
             try:
                 self._wayland_process = subprocess.Popen(
                     cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -176,11 +195,15 @@ class ScreenRecorder:
         try:
             with mss.mss() as sct:
                 monitor = sct.monitors[1]
-                width = monitor["width"]
-                height = monitor["height"]
+                capture_monitor = self._capture_monitor or monitor
+                width = capture_monitor["width"]
+                height = capture_monitor["height"]
 
             width = width if width % 2 == 0 else width - 1
             height = height if height % 2 == 0 else height - 1
+            capture_monitor = {**capture_monitor, "width": width, "height": height}
+            if self._capture_monitor:
+                self._capture_monitor = capture_monitor
 
             crf = get_quality_crf(self.config.quality)
             preset = get_quality_preset(self.config.quality)
@@ -258,6 +281,13 @@ class ScreenRecorder:
         process = self._ffmpeg_process
         if not process or not process.stdin:
             return
+        if count > MAX_FRAMES_PER_CAPTURE:
+            if not self._warned_frame_backlog:
+                console.print(f"[yellow]Capture fell behind; limiting frame catch-up to {MAX_FRAMES_PER_CAPTURE} frames per capture.[/yellow]")
+                self._warned_frame_backlog = True
+            count = MAX_FRAMES_PER_CAPTURE
+        else:
+            self._warned_frame_backlog = False
         for _ in range(count):
             if not self._is_recording:
                 break
@@ -275,7 +305,7 @@ class ScreenRecorder:
 
         try:
             with mss.mss() as sct:
-                monitor = {
+                monitor = self._capture_monitor or {
                     "top": sct.monitors[1]["top"],
                     "left": sct.monitors[1]["left"],
                     "width": width,

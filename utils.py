@@ -8,10 +8,21 @@ import select
 import time
 from datetime import datetime
 from pathlib import Path
+import re
 
 from rich.console import Console
 
 console = Console()
+
+
+def parse_region(value: str) -> tuple[int, int, int, int]:
+    """Parse a capture region as X,Y,WIDTH,HEIGHT."""
+    if not re.fullmatch(r"\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+\s*", value):
+        raise ValueError("Region must be X,Y,WIDTH,HEIGHT")
+    x, y, width, height = (int(part.strip()) for part in value.split(","))
+    if width <= 0 or height <= 0:
+        raise ValueError("Region width and height must be positive")
+    return x, y, width, height
 
 
 def check_ffmpeg() -> bool:
