@@ -1,15 +1,17 @@
 """Settings menu for RecCLI."""
 
+from pathlib import Path
+
 from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Prompt
 
 from config import (
-    Config,
     VALID_FPS_OPTIONS,
     VALID_QUALITY_OPTIONS,
-    save_config,
+    Config,
     reset_config,
+    save_config,
 )
 from utils import clear_screen
 
@@ -93,14 +95,23 @@ def _change_output_folder(config: Config) -> Config:
     """Change the output folder setting."""
     console.print(f"\n[cyan]Current output folder:[/cyan] {config.output_folder}")
 
-    folder = Prompt.ask("Enter new output folder", default=config.output_folder)
-    folder = folder.strip()
-    if folder:
+    folder = Prompt.ask("Enter new output folder", default=config.output_folder).strip()
+    if not folder:
+        console.print("[yellow]Invalid folder name. No changes made.[/yellow]")
+        return config
+
+    folder = str(Path(folder).expanduser())
+    existing = Path(folder)
+    if existing.exists() and not existing.is_dir():
+        console.print(
+            "[yellow]That path is an existing file. No changes made.[/yellow]"
+        )
+    else:
         config.output_folder = folder
         save_config(config)
-        console.print(f"[green]Output folder set to '{config.output_folder}'.[/green]")
-    else:
-        console.print("[yellow]Invalid folder name. No changes made.[/yellow]")
+        console.print(
+            f"[green]Output folder set to '{config.output_folder}'.[/green]"
+        )
     return config
 
 
@@ -127,20 +138,30 @@ def _change_filename_format(config: Config) -> Config:
     """Change the filename format setting."""
     console.print(f"\n[cyan]Current format:[/cyan] {config.filename_format}")
     console.print(
-        "[dim]Placeholders: {{YYYY}}, {{MM}}, {{DD}}, {{HH}}, {{MM}}, {{SS}}[/dim]"
+        "[dim]Placeholders: {YYYY} year, {MM} month, {DD} day, "
+        "{HH} hour, {MIN} minute, {SS} second[/dim]"
     )
     console.print(
-        "[dim]Example: recording_{{YYYY}}-{{MM}}-{{DD}}_{{HH}}-{{MM}}-{{SS}}[/dim]"
+        "[dim]The legacy default reuses {MM} twice (month, then minute); "
+        "use {MIN} for minutes in custom formats.[/dim]"
+    )
+    console.print(
+        "[dim]Example: recording_{YYYY}-{MM}-{DD}_{HH}-{MIN}-{SS}[/dim]"
     )
 
     fmt = Prompt.ask("Enter filename format", default=config.filename_format)
     fmt = fmt.strip()
-    if fmt:
+    if not fmt:
+        console.print("[yellow]Invalid format. No changes made.[/yellow]")
+    elif "/" in fmt or "\\" in fmt or ".." in fmt:
+        console.print(
+            "[yellow]Filename formats cannot contain path separators or '..'. "
+            "No changes made.[/yellow]"
+        )
+    else:
         config.filename_format = fmt
         save_config(config)
         console.print(f"[green]Filename format set to '{config.filename_format}'.[/green]")
-    else:
-        console.print("[yellow]Invalid format. No changes made.[/yellow]")
     return config
 
 

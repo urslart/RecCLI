@@ -2,10 +2,11 @@
 
 import json
 import os
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from rich.console import Console
 
 # Default configuration values
 DEFAULT_FPS: int = 60
@@ -14,14 +15,14 @@ DEFAULT_OUTPUT: str = str(Path.home() / "Videos" / "RecCLI")
 DEFAULT_COUNTDOWN: int = 3
 DEFAULT_FILENAME_FORMAT: str = "recording_{YYYY}-{MM}-{DD}_{HH}-{MM}-{SS}"
 
+VALID_FPS_OPTIONS: list[int] = [15, 24, 30, 60]
+VALID_QUALITY_OPTIONS: list[str] = ["low", "medium", "high"]
+
 
 def get_config_path() -> Path:
     """Return the per-user Linux config path."""
-    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
     return base / "reccli" / "config.json"
-
-VALID_FPS_OPTIONS: list[int] = [15, 24, 30, 60]
-VALID_QUALITY_OPTIONS: list[str] = ["low", "medium", "high"]
 
 
 @dataclass
@@ -55,6 +56,9 @@ class Config:
         output_folder = data.get("output_folder", DEFAULT_OUTPUT)
         if not isinstance(output_folder, str) or not output_folder.strip():
             output_folder = DEFAULT_OUTPUT
+        else:
+            # Accept ``~/Videos`` style values and store the expanded form.
+            output_folder = str(Path(output_folder.strip()).expanduser())
 
         countdown = data.get("countdown", DEFAULT_COUNTDOWN)
         if type(countdown) is not int or countdown < 0 or countdown > 10:
@@ -88,13 +92,15 @@ def load_config() -> Config:
                 # settings out of the project directory.
                 output_path = Path(config.output_folder)
                 if not output_path.is_absolute():
-                    config.output_folder = str((legacy_path.parent / output_path).resolve())
+                    config.output_folder = str(
+                        (legacy_path.parent / output_path).resolve()
+                    )
                 save_config(config)
                 return config
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                # A broken legacy file should not block startup.
                 pass
 
-    if not config_path.exists():
         config = Config()
         save_config(config)
         return config
@@ -102,24 +108,34 @@ def load_config() -> Config:
     try:
         with open(config_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        config = Config.from_dict(data)
-        return config
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        # Invalid config file — reset to defaults
+        return Config.from_dict(data)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
+        # Invalid config file — keep a backup and fall back to defaults.
+        backup_path = config_path.with_suffix(".invalid")
+        try:
+            config_path.replace(backup_path)
+        except OSError:
+            backup_path = None
+        Console().print(
+            f"[yellow]Could not read configuration ({e}); using defaults."
+            + (f" Backup saved to {backup_path}[/yellow]" if backup_path else "[/yellow]")
+        )
         config = Config()
         save_config(config)
         return config
 
 
 def save_config(config: Config) -> None:
-    """Save configuration to config.json."""
+    """Save configuration atomically to the per-user config file."""
     try:
         config_path = get_config_path()
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(config_path, "w", encoding="utf-8") as f:
+        tmp_path = config_path.with_suffix(config_path.suffix + ".tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(config.to_dict(), f, indent=4)
+            f.write("\n")
+        os.replace(tmp_path, config_path)
     except OSError as e:
-        from rich.console import Console
         Console().print(f"[red]Error saving configuration: {e}[/red]")
 
 
