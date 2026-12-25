@@ -6,8 +6,8 @@ Optionally records audio alongside video.
 The capture loop uses wall-clock timing rather than assuming that every
 captured frame took exactly 1/FPS seconds to produce. This prevents the
 recorded video from becoming shorter than the real recording when MSS or
-FFmpeg temporarily stalls. If the loop falls too far behind to recover, it
-resynchronises the frame timeline instead of staying permanently behind.
+FFmpeg temporarily stalls. Catch-up frames are written instead of dropping
+the backlog, so a temporary stall does not create missing video chunks.
 """
 
 import math
@@ -32,9 +32,6 @@ from config import Config
 from utils import get_quality_crf, get_quality_preset
 
 console = Console()
-# Maximum number of duplicated frames written in a single catch-up step.
-# Beyond this the timeline is resynchronised (see _capture_loop).
-MAX_FRAMES_PER_CAPTURE = 4
 
 
 class ScreenRecorder:
@@ -57,6 +54,7 @@ class ScreenRecorder:
 
         self._is_recording = False
         self._is_paused = False
+        self._stop_requested = False
         self._thread: Optional[threading.Thread] = None
         self._ffmpeg_process: Optional[subprocess.Popen] = None
         self._audio_recorder: Optional[AudioRecorder] = None
@@ -66,7 +64,7 @@ class ScreenRecorder:
         self._lock = threading.Lock()
         self._capture_start_time: float = 0.0
         self._frames_written: int = 0
-        self._warned_frame_backlog = False
+        self._last_frame_data: Optional[bytes] = None
         self._video_only_path: str = output_path
         self._wayland_process: Optional[subprocess.Popen] = None
         self._wayland_capture = bool(os.environ.get("WAYLAND_DISPLAY"))
@@ -315,6 +313,8 @@ class ScreenRecorder:
                 self._start_time = video_started_at
                 self._pause_offset = 0.0
                 self._pause_start = 0.0
+                self._stop_requested = False
+                self._last_frame_data = None
                 self._is_paused = False
                 self._is_recording = True
                 return True
@@ -412,6 +412,8 @@ class ScreenRecorder:
             self._pause_offset = 0.0
             self._pause_start = 0.0
             self._frames_written = 0
+            self._stop_requested = False
+            self._last_frame_data = None
             self._is_paused = False
             self._is_recording = True
 
@@ -463,8 +465,23 @@ class ScreenRecorder:
         except OSError:
             return str(video_only)
 
-    def _write_frame(self, frame_data: bytes, count: int) -> None:
-        """Write a frame to FFmpeg, repeated count times."""
+    def _frames_due(self, now: float, fps: int) -> int:
+        """Return the number of CFR frames due on the active video timeline."""
+        if self._is_paused:
+            # A pause freezes the capture timeline at its pause timestamp.
+            now = self._pause_start
+        elapsed = max(0.0, now - self._capture_start_time)
+        expected_frames = max(1, int(elapsed * fps) + 1)
+        return max(0, expected_frames - self._frames_written)
+
+    def _write_frame(
+        self, frame_data: bytes, count: int, *, final: bool = False
+    ) -> None:
+        """Write a frame to FFmpeg, repeated count times.
+
+        ``final`` is used only by the stop-thread drain after the capture
+        thread has exited.
+        """
         if count <= 0:
             return
         process = self._ffmpeg_process
@@ -475,7 +492,18 @@ class ScreenRecorder:
             self._is_recording = False
             return
         for _ in range(count):
-            if not self._is_recording:
+            # If pause arrives between frames, wait instead of writing the
+            # rest of a catch-up burst into the paused interval. The frame
+            # already inside stdin.write() is allowed to finish; it belongs to
+            # the pre-pause timeline. A stop request bypasses this wait so the
+            # final drain can flush frames due before the stop.
+            while (
+                self._is_paused
+                and self._is_recording
+                and not self._stop_requested
+            ):
+                time.sleep(0.02)
+            if not self._is_recording or (self._stop_requested and not final):
                 break
             try:
                 process.stdin.write(frame_data)
@@ -501,7 +529,7 @@ class ScreenRecorder:
 
                 next_capture_time = time.perf_counter()
 
-                while self._is_recording:
+                while self._is_recording and not self._stop_requested:
                     if self._is_paused:
                         time.sleep(0.02)
                         next_capture_time = time.perf_counter()
@@ -528,31 +556,27 @@ class ScreenRecorder:
                         next_capture_time = time.perf_counter()
                         continue
 
-                    # Calculate how many CFR frames should exist by this point
-                    # in real time. If capture/encoding took longer than the
-                    # target interval, duplicate the newest frame instead of
-                    # silently losing several seconds from the output.
-                    elapsed = time.perf_counter() - self._capture_start_time
-                    expected_frames = max(1, int(elapsed * fps) + 1)
-                    frames_to_write = expected_frames - self._frames_written
-
-                    if frames_to_write > MAX_FRAMES_PER_CAPTURE:
-                        if not self._warned_frame_backlog:
-                            console.print(
-                                "[yellow]Capture fell behind; resynchronising "
-                                "the recording timeline.[/yellow]"
-                            )
-                            self._warned_frame_backlog = True
-                        # Resync to the frames actually written rather than
-                        # staying permanently behind and producing a
-                        # slideshow-like video.
-                        self._capture_start_time = time.perf_counter() - (
-                            self._frames_written / fps
+                    # Do not turn a frame grabbed after pause began into
+                    # catch-up frames for the paused interval. The lock is
+                    # only held for this short check/calculation, never for
+                    # MSS or FFmpeg I/O, so pause remains responsive during a
+                    # stall.
+                    with self._lock:
+                        if not self._is_recording or self._stop_requested:
+                            break
+                        if self._is_paused:
+                            next_capture_time = time.perf_counter()
+                            continue
+                        self._last_frame_data = frame_data
+                        frames_to_write = self._frames_due(
+                            time.perf_counter(), fps
                         )
-                        frames_to_write = 1
-                    else:
-                        self._warned_frame_backlog = False
 
+                    # Write the complete catch-up count. Resetting the
+                    # timeline here would permanently discard frames whenever
+                    # MSS or FFmpeg stalls, leaving missing chunks. The count
+                    # was calculated before an in-progress pause can begin, so
+                    # an already-writing frame cannot add paused-time frames.
                     self._write_frame(frame_data, frames_to_write)
 
                     next_capture_time += frame_interval
@@ -648,9 +672,11 @@ class ScreenRecorder:
         a slow audio-device restart from becoming an A/V offset. On pause,
         Wayland video is suspended before potentially blocking audio shutdown.
         """
-        if not self._is_recording:
+        if not self._is_recording or self._stop_requested:
             return
         with self._lock:
+            if self._stop_requested:
+                return
             if self._is_paused:
                 if self._audio_recorder:
                     self._audio_recorder.pause()
@@ -671,7 +697,14 @@ class ScreenRecorder:
 
     def stop(self) -> Optional[str]:
         """Stop recording and finalize the output file."""
-        self._is_recording = False
+        with self._lock:
+            self._stop_requested = True
+            stop_time = time.perf_counter()
+            # Wayland has no Python capture thread to drain. X11 keeps its
+            # recording flag set until the capture thread and final drain are
+            # finished, so _write_frame() can flush the remaining CFR frames.
+            if self._wayland_process:
+                self._is_recording = False
 
         if self._wayland_process:
             process = self._wayland_process
@@ -688,7 +721,28 @@ class ScreenRecorder:
             self._wayland_process = None
         else:
             if self._thread and self._thread.is_alive():
-                self._thread.join(timeout=10)
+                self._thread.join(timeout=30)
+            if self._thread and self._thread.is_alive():
+                # Do not leave a capture thread writing after the pipe closes
+                # if a backend is stuck. Normal stops finish in the first join.
+                with self._lock:
+                    self._is_recording = False
+                self._thread.join(timeout=5)
+
+            if (
+                (self._thread is None or not self._thread.is_alive())
+                and self._last_frame_data is not None
+            ):
+                # The capture thread has exited, so this is the only writer.
+                # Use the stop request time (or the pause timestamp) rather
+                # than the later join time to avoid adding extra frames.
+                self._write_frame(
+                    self._last_frame_data,
+                    self._frames_due(stop_time, max(1, int(self.config.fps))),
+                    final=True,
+                )
+            with self._lock:
+                self._is_recording = False
 
             if self._ffmpeg_process and self._ffmpeg_process.stdin:
                 try:

@@ -1,4 +1,6 @@
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -132,6 +134,119 @@ class WriteFrameTests(unittest.TestCase):
         self.recorder._write_frame(b"frame", 1)
         self.assertFalse(self.recorder._is_recording)
         self.assertIn("stopped accepting", self.recorder.error)
+
+    def test_capture_writes_full_backlog_without_resync(self):
+        recorder = ScreenRecorder(Config(fps=60), "/tmp/out.mp4")
+        recorder._is_recording = True
+        recorder._capture_start_time = time.perf_counter() - 0.2
+        recorder._capture_monitor = {
+            "top": 0,
+            "left": 0,
+            "width": 64,
+            "height": 64,
+        }
+        process = _FakeProcess()
+        recorder._ffmpeg_process = process
+        timeline = recorder._capture_start_time
+
+        class Image:
+            raw = b"frame"
+
+        class Mss:
+            def __init__(self):
+                self.calls = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def grab(self, monitor):
+                self.calls += 1
+                if self.calls == 1:
+                    return Image()
+                recorder._is_recording = False
+                raise RuntimeError("stop test capture")
+
+        with patch(
+            "recorder.mss", SimpleNamespace(mss=lambda: Mss())
+        ):
+            recorder._capture_loop(64, 64)
+
+        self.assertGreater(len(process.stdin.writes), 4)
+        self.assertEqual(recorder._frames_written, len(process.stdin.writes))
+        self.assertEqual(recorder._capture_start_time, timeline)
+
+    def test_stop_drains_frames_due_at_stop_time(self):
+        class Stdin(_FakeStdin):
+            def __init__(self):
+                super().__init__()
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class Process(_FakeProcess):
+            def __init__(self):
+                super().__init__(stdin=Stdin())
+
+            def wait(self, timeout=None):
+                return 0
+
+        recorder = ScreenRecorder(Config(fps=60), "/tmp/out.mp4")
+        recorder._is_recording = True
+        recorder._capture_start_time = time.perf_counter() - 0.2
+        recorder._last_frame_data = b"frame"
+        process = Process()
+        recorder._ffmpeg_process = process
+
+        recorder.stop()
+
+        self.assertGreater(len(process.stdin.writes), 4)
+        self.assertTrue(process.stdin.closed)
+        self.assertFalse(recorder._is_recording)
+
+    def test_pause_holds_remaining_catchup_frames(self):
+        class BlockingStdin(_FakeStdin):
+            def __init__(self):
+                super().__init__()
+                self.entered = threading.Event()
+                self.release = threading.Event()
+                self.calls = 0
+
+            def write(self, data):
+                self.calls += 1
+                if self.calls == 1:
+                    self.entered.set()
+                    self.release.wait(2)
+                super().write(data)
+
+        recorder = ScreenRecorder(Config(fps=60), "/tmp/out.mp4")
+        recorder._is_recording = True
+        stdin = BlockingStdin()
+        recorder._ffmpeg_process = _FakeProcess(stdin=stdin)
+        thread = threading.Thread(
+            target=recorder._write_frame, args=(b"frame", 5), daemon=True
+        )
+        thread.start()
+        self.assertTrue(stdin.entered.wait(1))
+        try:
+            recorder.pause()
+            stdin.release.set()
+            time.sleep(0.1)
+            self.assertEqual(len(stdin.writes), 1)
+            self.assertTrue(thread.is_alive())
+            recorder.pause()
+            thread.join(1)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(stdin.writes), 5)
+        finally:
+            stdin.release.set()
+            if recorder.is_paused:
+                recorder.pause()
+            thread.join(1)
+            recorder._is_recording = False
 
 
 class PauseAndElapsedTests(unittest.TestCase):
