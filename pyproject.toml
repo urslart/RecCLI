@@ -8,6 +8,20 @@ version = "1.0.0"
 description = "A terminal screen and audio recorder"
 readme = "README.md"
 requires-python = ">=3.10"
+license = { file = "LICENSE" }
+keywords = ["screen-recorder", "audio-recorder", "cli", "ffmpeg", "linux"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Recording",
+    "Topic :: Multimedia :: Video :: Capture",
+]
 dependencies = [
     "mss>=9.0.0",
     "sounddevice>=0.4.6",
@@ -16,8 +30,28 @@ dependencies = [
     "numpy>=1.24.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "ruff>=0.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/urslart/RecCLI"
+Repository = "https://github.com/urslart/RecCLI"
+
 [project.scripts]
 reccli = "main:main"
 
 [tool.setuptools]
 py-modules = ["main", "menu", "recorder", "audio", "settings", "config", "utils"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

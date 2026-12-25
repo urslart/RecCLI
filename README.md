@@ -16,7 +16,7 @@ A lightweight, modern command-line screen and audio recorder for Linux.
 
 - Python 3.10+
 - Linux with Wayland or X11
-- [FFmpeg](https://ffmpeg.org/) (must be on your system PATH)
+- [FFmpeg](https://ffmpeg.org/) and `ffprobe` (must be on your system PATH)
 - On Wayland: `wf-recorder` and a wlroots compositor such as Hyprland
 - On Linux audio: PipeWire or PulseAudio with an output monitor source
 
@@ -62,7 +62,9 @@ reccli
 ```
 
 Settings are stored in `~/.config/reccli/config.json` and new recordings go to
-`~/Videos/RecCLI`. The existing project-local settings are migrated on first run.
+`~/Videos/RecCLI`. An existing project-local `config.json` from an older
+installation is migrated on first run.
+
 To update a clone installation, run `git pull` inside the cloned folder, then
 rerun `./install.sh` to refresh dependencies. The code changes take effect from
 the clone immediately because the Python environment installs the project in
@@ -91,13 +93,27 @@ reccli --screen --region 100,100,800,600
 reccli --audio --duration 60
 reccli --microphone
 reccli --screen --microphone --no-menu
+reccli --version
 ```
+
+| Option         | Meaning                                              |
+|----------------|------------------------------------------------------|
+| `--no-menu`    | Skip the menu and record immediately                 |
+| `--screen`     | Record the screen                                    |
+| `--audio`      | Record system audio                                  |
+| `--microphone` | Record microphone audio                              |
+| `--duration N` | Stop after `N` seconds (positive number)             |
+| `--region X,Y,W,H` | Capture a region (requires `--screen`)           |
+| `--verbose`    | Show a full traceback on fatal errors                |
+| `--version`    | Print the version and exit                           |
 
 `--audio` records system audio; `--microphone` records the mic. Combine them
 with `--screen` for video, or use either audio option by itself for audio-only
 recording. A timed recording stops automatically; without `--duration`, press
 Ctrl+C to stop. Region coordinates are relative to the primary monitor on X11
 and use the compositor's screen coordinates with `wf-recorder` on Wayland.
+Output filenames are made unique automatically, so two recordings started in
+the same second do not overwrite each other.
 
 The application will display a menu:
 
@@ -171,7 +187,15 @@ Configurable through the Settings menu:
 | Countdown        | 3 seconds                                      | 0–10 seconds          |
 | Filename Format  | recording_{YYYY}-{MM}-{DD}_{HH}-{MM}-{SS}     | Custom pattern        |
 
+Filename placeholders are `{YYYY}` year, `{MM}` month, `{DD}` day, `{HH}`
+hour, `{MIN}` minute, and `{SS}` second. The legacy default reuses `{MM}`
+twice, where the second occurrence means minute; use `{MIN}` for minutes in
+custom formats. Path separators and `..` are rejected. `~` in the output
+folder is expanded to your home directory.
+
 Settings are stored in the per-user config folder and persist between sessions.
+If the config file is unreadable, it is backed up as `config.invalid` and the
+defaults are used.
 
 ## Project Structure
 
@@ -187,9 +211,21 @@ reccli/
 ├── pyproject.toml     # Python package and `reccli` command metadata
 ├── requirements.txt   # Python dependencies
 ├── install.sh         # User-level Linux installer
+├── tests/             # Unit tests for helpers and state logic
+├── .github/workflows/ # CI: lint and test on push/pull request
 ├── README.md          # This file
 ├── LICENSE            # MIT license
 └── .gitignore         # Excludes local recordings and build artifacts
+```
+
+## Development
+
+Install the project with its development dependencies and run the tests:
+
+```bash
+python -m pip install -e ".[dev]"
+ruff check .
+python -m unittest discover -s tests -v
 ```
 
 ## How It Works
@@ -203,6 +239,24 @@ reccli/
 4. **Audio/Video Muxing**: When recording screen + audio, the video and audio are recorded separately and then muxed together by FFmpeg.
 
 5. **Terminal UI**: Built with [Rich](https://rich.readthedocs.io/) for a clean, modern terminal interface.
+
+## Troubleshooting
+
+- **No sound in the recording** — make sure PipeWire/PulseAudio is running and
+  that `pactl` and `parec` are installed. `pactl list short sources` should show
+  a `.monitor` source for your default sink.
+- **Microphone records system audio** — RecCLI deliberately skips monitor and
+  loopback sources when selecting a microphone. If no real input device is
+  visible, check the PulseAudio/PortAudio input list.
+- **Wayland capture fails** — `wf-recorder` needs a wlroots compositor with the
+  screencopy protocol enabled (Hyprland, Sway, River, …). Check the compositor
+  logs for permission/protocol errors.
+- **`ffprobe` not found** — install the FFmpeg package. Without it, RecCLI
+  cannot read the final video duration, so muxed audio may not match the video
+  length.
+- **Audio/video drift after pausing** — pause/resume is handled per source
+  (video capture is paused, `parec` is stopped/continued, and microphone
+  samples are dropped while paused), so the timelines stay aligned.
 
 ## License
 

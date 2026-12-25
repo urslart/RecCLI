@@ -1,18 +1,24 @@
 """Utility functions for RecCLI."""
 
 import os
+import re
+import select
 import shutil
 import subprocess
 import sys
-import select
 import time
 from datetime import datetime
 from pathlib import Path
-import re
 
 from rich.console import Console
 
 console = Console()
+
+# Placeholders accepted in the filename format setting.
+_PLACEHOLDER_RE = re.compile(r"\{(YYYY|MM|DD|HH|MIN|SS)\}")
+
+# Characters that are unsafe or that would escape the output folder.
+_UNSAFE_FILENAME_CHARS = '<>:"/\\|?*'
 
 
 def parse_region(value: str) -> tuple[int, int, int, int]:
@@ -30,17 +36,46 @@ def check_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
+def check_ffprobe() -> bool:
+    """Check if ffprobe is available on the system PATH.
+
+    ffprobe is used to read the final video duration before muxing audio.
+    It is normally installed alongside FFmpeg.
+    """
+    return shutil.which("ffprobe") is not None
+
+
 def ensure_output_folder(folder: str) -> Path:
-    """Ensure the output folder exists, creating it if necessary."""
-    path = Path(folder)
+    """Ensure the output folder exists, creating it if necessary.
+
+    ``~`` is expanded to the user's home directory. If the configured folder
+    cannot be created, fall back to ``Recordings/`` in the current directory.
+    """
+    path = Path(folder).expanduser()
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         console.print(f"[red]Error creating output folder '{folder}': {e}[/red]")
-        console.print("[yellow]Falling back to 'Recordings/' folder.[/yellow]")
-        path = Path("Recordings")
-        path.mkdir(parents=True, exist_ok=True)
+        fallback = Path("Recordings").expanduser()
+        console.print(f"[yellow]Falling back to '{fallback}/'.[/yellow]")
+        try:
+            fallback.mkdir(parents=True, exist_ok=True)
+        except OSError as fallback_error:
+            console.print(
+                f"[red]Could not create the fallback folder either: {fallback_error}[/red]"
+            )
+            raise
+        return fallback
     return path
+
+
+def _sanitize_filename(name: str) -> str:
+    """Remove characters that are unsafe in filenames or that escape folders."""
+    cleaned = "".join(
+        "_" if ch in _UNSAFE_FILENAME_CHARS or ord(ch) < 32 else ch
+        for ch in name
+    ).strip(" .")
+    return cleaned or "recording"
 
 
 def generate_filename(fmt: str, extension: str) -> str:
@@ -51,34 +86,51 @@ def generate_filename(fmt: str, extension: str) -> str:
         {MM}   - 2-digit month
         {DD}   - 2-digit day
         {HH}   - 2-digit hour (24h)
-        {MIN}  - 2-digit minute  (use MIN to avoid collision with MM=month)
+        {MIN}  - 2-digit minute (use MIN to avoid confusion with MM=month)
         {SS}   - 2-digit second
 
-    Legacy support:
-        The format string may also use the pattern with duplicate {MM} —
-        the first {MM} is treated as month, the second as minute when the
-        default format "recording_{YYYY}-{MM}-{DD}_{HH}-{MM}-{SS}" is used.
+    Legacy behavior: the default format reuses ``{MM}`` twice, where the
+    second occurrence means minute. That rule is applied only when a format
+    has two or more ``{MM}`` placeholders and no explicit ``{MIN}``.
     """
     now = datetime.now()
+    values = {
+        "YYYY": now.strftime("%Y"),
+        "MM": now.strftime("%m"),
+        "DD": now.strftime("%d"),
+        "HH": now.strftime("%H"),
+        "MIN": now.strftime("%M"),
+        "SS": now.strftime("%S"),
+    }
 
-    # Handle the default format which reuses {MM} for both month and minute
-    # by doing sequential replacement
-    name = fmt
-    name = name.replace("{YYYY}", now.strftime("%Y"), 1)
+    matches = _PLACEHOLDER_RE.findall(fmt)
+    legacy_minute = matches.count("MM") >= 2 and "MIN" not in matches
 
-    # First {MM} = month
-    name = name.replace("{MM}", now.strftime("%m"), 1)
+    def replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key == "MM" and legacy_minute:
+            # First {MM} is the month, any later {MM} is the minute.
+            if match.start() == fmt.find("{MM}"):
+                return values["MM"]
+            return values["MIN"]
+        return values[key]
 
-    name = name.replace("{DD}", now.strftime("%d"), 1)
-    name = name.replace("{HH}", now.strftime("%H"), 1)
-
-    # Second {MM} = minute (if still present) or {MIN}
-    name = name.replace("{MM}", now.strftime("%M"), 1)
-    name = name.replace("{MIN}", now.strftime("%M"), 1)
-
-    name = name.replace("{SS}", now.strftime("%S"), 1)
-
+    name = _PLACEHOLDER_RE.sub(replace, fmt)
+    name = _sanitize_filename(name)
     return f"{name}.{extension}"
+
+
+def unique_output_path(folder: str | Path, filename: str) -> Path:
+    """Return a path in ``folder`` that does not overwrite an existing file."""
+    base = Path(folder) / filename
+    if not base.exists():
+        return base
+    counter = 2
+    while True:
+        candidate = base.with_name(f"{base.stem} ({counter}){base.suffix}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
 
 
 def format_duration(seconds: float) -> str:
@@ -104,9 +156,13 @@ def format_file_size(size_bytes: int) -> str:
 
 def open_folder(path: str) -> None:
     """Open a folder in the Linux desktop's default file manager."""
-    folder = Path(path).resolve()
+    folder = Path(path).expanduser().resolve()
     try:
-        subprocess.Popen(["xdg-open", str(folder)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(
+            ["xdg-open", str(folder)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     except OSError as e:
         console.print(f"[red]Could not open folder: {e}[/red]")
 
@@ -117,20 +173,37 @@ def clear_screen() -> None:
 
 
 def read_key(timeout: float = 0.05) -> str:
-    """Read one key from a Unix terminal without blocking."""
+    """Read one key from a Unix terminal without blocking.
+
+    Returns an empty string when stdin is not an interactive terminal or when
+    the terminal cannot be put into cbreak mode (for example when it is being
+    piped). Never raises for terminal-related errors.
+    """
     import termios
     import tty
+
     if not sys.stdin.isatty():
         time.sleep(timeout)
         return ""
+
     fd = sys.stdin.fileno()
-    previous = termios.tcgetattr(fd)
+    try:
+        previous = termios.tcgetattr(fd)
+    except (OSError, termios.error):
+        time.sleep(timeout)
+        return ""
+
     try:
         tty.setcbreak(fd)
         ready, _, _ = select.select([sys.stdin], [], [], timeout)
         return sys.stdin.read(1).lower() if ready else ""
+    except (OSError, termios.error):
+        return ""
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+        except (OSError, termios.error):
+            pass
 
 
 def get_quality_crf(quality: str) -> int:

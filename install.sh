@@ -18,6 +18,11 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
+if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+    printf 'Python 3.10 or later is required. Install a newer Python using your distro package manager.\n' >&2
+    exit 1
+fi
+
 if [[ -e "$launcher" || -L "$launcher" ]]; then
     resolved_launcher="$(readlink -f -- "$launcher" 2>/dev/null || true)"
     if [[ "$resolved_launcher" != "${venv_dir}/bin/reccli" ]]; then
@@ -35,7 +40,10 @@ if [[ ! -x "${venv_dir}/bin/python" ]]; then
     }
 fi
 
-"${venv_dir}/bin/python" -m pip install --upgrade pip
+export PIP_DISABLE_PIP_VERSION_CHECK=1
+if ! "${venv_dir}/bin/python" -m pip install --upgrade pip; then
+    printf 'Warning: could not upgrade pip; continuing with the bundled version.\n' >&2
+fi
 "${venv_dir}/bin/python" -m pip install --editable "$project_dir"
 
 ln -sfn -- "${venv_dir}/bin/reccli" "$launcher"
@@ -43,7 +51,7 @@ ln -sfn -- "${venv_dir}/bin/reccli" "$launcher"
 printf '\nInstalled the reccli command at %s\n' "$launcher"
 
 missing=()
-for tool in ffmpeg; do
+for tool in ffmpeg ffprobe; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
 if [[ -n "${WAYLAND_DISPLAY:-}" ]] && ! command -v wf-recorder >/dev/null 2>&1; then
