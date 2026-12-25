@@ -230,7 +230,7 @@ python -m unittest discover -s tests -v
 
 ## How It Works
 
-1. **Screen Capture**: Uses [MSS](https://python-mss.readthedocs.io/) on X11. On Wayland, it uses `wf-recorder` to capture through the compositor's screencopy protocol.
+1. **Screen Capture**: Uses [MSS](https://python-mss.readthedocs.io/) on X11. On Wayland, it uses `wf-recorder` to capture through the compositor's screencopy protocol. Pauses finalize numbered video segments, which are joined with normalized timestamps when recording stops.
 
 2. **Video Encoding**: FFmpeg produces H.264 MP4 using the selected CRF quality and a lightweight real-time x264 preset.
 
@@ -254,11 +254,11 @@ python -m unittest discover -s tests -v
 - **`ffprobe` not found** — install the FFmpeg package for precise duration
   trimming. Without it, RecCLI uses a shortest-stream mux fallback, which can
   be less precise about the final audio padding.
-- **Audio/video drift after pausing** — video capture is paused, `parec` is
-  suspended/continued, and SoundDevice input streams are stopped/restarted.
-  The muxer uses the same active recording timeline and does not append
-  unbounded audio padding. If drift remains, check that `ffprobe` is installed
-  and that no other application is holding the audio device.
+- **Audio/video drift after pausing** — X11 keeps its active frame timeline;
+  Wayland finalizes a fresh video segment on each resume instead of suspending
+  the encoder. Audio uses the existing pause/resume handling, and the muxer
+  bounds padding by the video duration. If drift remains, check that `ffprobe`
+  is installed and that no other application is holding the audio device.
 
 ## License
 

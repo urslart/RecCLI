@@ -202,17 +202,17 @@ def _live_recording_loop(
                 _show_save_result(recorder.stop(), output_path, interactive)
                 return
 
-            # Check file size
+            # Check file size. Wayland writes numbered segments until the
+            # final concat, so use the recorder's current path when available.
             file_size = 0
             try:
-                p = Path(output_path)
-                if p.exists():
-                    file_size = p.stat().st_size
-                else:
-                    # Check video-only path
-                    vo = Path(output_path.replace(".mp4", "_video_only.mp4"))
-                    if vo.exists():
-                        file_size = vo.stat().st_size
+                paths = [Path(output_path), Path(recorder.current_video_path)]
+                vo = Path(output_path.replace(".mp4", "_video_only.mp4"))
+                paths.append(vo)
+                for path in paths:
+                    if path.exists():
+                        file_size = path.stat().st_size
+                        break
             except OSError:
                 pass
 

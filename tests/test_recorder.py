@@ -1,3 +1,4 @@
+import signal
 import tempfile
 import threading
 import time
@@ -320,6 +321,138 @@ class RegionValidationTests(unittest.TestCase):
     def test_no_region_is_always_valid(self):
         recorder = ScreenRecorder(Config(), "/tmp/out.mp4")
         self.assertTrue(recorder._validate_region())
+
+
+class _FakeWaylandProcess:
+    def __init__(self, command):
+        self.command = command
+        self.signals = []
+        self.wait_timeouts = []
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def send_signal(self, sig):
+        self.signals.append(sig)
+        self.returncode = 0
+
+    def wait(self, timeout=None):
+        self.wait_timeouts.append(timeout)
+        self.returncode = 0
+        return 0
+
+    def kill(self):
+        self.returncode = -9
+
+
+class WaylandSegmentTests(unittest.TestCase):
+    def _recorder(self, output):
+        recorder = ScreenRecorder(Config(fps=30), str(output))
+        recorder._wayland_capture = True
+        recorder._is_recording = True
+        recorder._start_time = time.perf_counter()
+        return recorder
+
+    @staticmethod
+    def _popen_factory(processes):
+        def popen(command, **kwargs):
+            output = Path(command[command.index("-f") + 1])
+            output.write_bytes(b"segment")
+            process = _FakeWaylandProcess(command)
+            processes.append(process)
+            return process
+
+        return popen
+
+    @staticmethod
+    def _concat_result(command, **kwargs):
+        Path(command[-1]).write_bytes(b"joined")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    def test_pause_finalizes_and_resume_starts_a_fresh_segment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "recording.mp4"
+            recorder = self._recorder(output)
+            processes = []
+            with (
+                patch(
+                    "recorder.subprocess.Popen",
+                    side_effect=self._popen_factory(processes),
+                ),
+                patch("recorder.subprocess.run", side_effect=self._concat_result) as run,
+                patch("recorder.time.sleep", return_value=None),
+                patch.object(
+                    recorder, "_wayland_segments_compatible", return_value=True
+                ),
+                patch("recorder.os.kill") as kill,
+            ):
+                self.assertTrue(recorder._start_wayland_segment())
+                recorder.pause()
+                self.assertTrue(recorder.is_paused)
+                self.assertIsNone(recorder._wayland_process)
+                self.assertEqual(processes[0].signals, [signal.SIGINT])
+
+                recorder.pause()
+                self.assertFalse(recorder.is_paused)
+                self.assertEqual(len(processes), 2)
+                self.assertEqual(recorder.stop(), str(output))
+
+            self.assertTrue(output.exists())
+            self.assertEqual(output.read_bytes(), b"joined")
+            self.assertEqual(processes[1].signals, [signal.SIGINT])
+            self.assertEqual(recorder._wayland_segments, [])
+            kill.assert_not_called()
+            concat_command = run.call_args[0][0]
+            self.assertIn("concat", concat_command)
+            self.assertIn("copy", concat_command)
+
+    def test_failed_resume_restores_pause_state_and_audio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorder = self._recorder(Path(tmp) / "recording.mp4")
+            recorder._wayland_segments = ["previous-segment.mp4"]
+            recorder._is_paused = True
+            recorder._pause_start = 10.0
+            recorder._pause_offset = 2.0
+            audio_states = []
+            recorder._audio_recorder = SimpleNamespace(
+                pause=lambda: audio_states.append(recorder.is_paused)
+            )
+            with (
+                patch.object(
+                    recorder, "_start_wayland_segment", return_value=False
+                ),
+                patch("recorder.time.perf_counter", return_value=15.0),
+            ):
+                recorder.pause()
+
+            self.assertTrue(recorder.is_paused)
+            self.assertEqual(recorder._pause_offset, 2.0)
+            self.assertEqual(recorder._pause_start, 15.0)
+            self.assertEqual(len(audio_states), 2)
+            self.assertIn("Could not restart", recorder.error)
+
+    def test_stop_while_paused_finalizes_the_last_segment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "recording.mp4"
+            recorder = self._recorder(output)
+            processes = []
+            with (
+                patch(
+                    "recorder.subprocess.Popen",
+                    side_effect=self._popen_factory(processes),
+                ),
+                patch("recorder.subprocess.run") as run,
+                patch("recorder.time.sleep", return_value=None),
+            ):
+                self.assertTrue(recorder._start_wayland_segment())
+                recorder.pause()
+                self.assertEqual(recorder.stop(), str(output))
+
+            self.assertEqual(len(processes), 1)
+            self.assertEqual(output.read_bytes(), b"segment")
+            run.assert_not_called()
+            self.assertFalse(recorder.is_paused)
 
 
 if __name__ == "__main__":

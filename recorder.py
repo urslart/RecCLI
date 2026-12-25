@@ -10,6 +10,7 @@ FFmpeg temporarily stalls. Catch-up frames are written instead of dropping
 the backlog, so a temporary stall does not create missing video chunks.
 """
 
+import json
 import math
 import os
 import shutil
@@ -67,6 +68,8 @@ class ScreenRecorder:
         self._last_frame_data: Optional[bytes] = None
         self._video_only_path: str = output_path
         self._wayland_process: Optional[subprocess.Popen] = None
+        self._wayland_segments: list[str] = []
+        self._wayland_segment_index = 0
         self._wayland_capture = bool(os.environ.get("WAYLAND_DISPLAY"))
         self._audio_offset: float = 0.0
         self._error: Optional[str] = None
@@ -121,6 +124,13 @@ class ScreenRecorder:
     @property
     def error(self) -> Optional[str]:
         return self._error
+
+    @property
+    def current_video_path(self) -> str:
+        """Return the file currently being written or awaiting finalization."""
+        if self._wayland_segments:
+            return self._wayland_segments[-1]
+        return self._video_only_path
 
     @property
     def elapsed_time(self) -> float:
@@ -261,67 +271,27 @@ class ScreenRecorder:
                 if self._audio_recorder
                 else self.output_path
             )
-            cmd = [
-                "wf-recorder",
-                "-y",
-                "-f",
-                self._video_only_path,
-                "-r",
-                str(self.config.fps),
-                "-c",
-                "libx264",
-                "-p",
-                f"crf={get_quality_crf(self.config.quality)}",
-                # Keep the compositor-driven capture path light enough for
-                # real-time 1080p recording, especially at 60 fps.
-                "-p",
-                "preset=ultrafast",
-                "-p",
-                "tune=zerolatency",
-                "-p",
-                "threads=1",
-                "-p",
-                "filter_threads=1",
-            ]
-            if self.region:
-                x, y, width, height = self.region
-                cmd.extend(["-g", f"{x},{y} {width}x{height}"])
-            try:
-                video_started_at = time.perf_counter()
-                self._wayland_process = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                time.sleep(0.25)
-                if self._wayland_process.poll() is not None:
-                    console.print(
-                        "[red]wf-recorder could not start. Check compositor "
-                        "capture permissions and FFmpeg codecs.[/red]"
-                    )
-                    self._wayland_process = None
-                    self._discard_audio()
-                    return False
-                if (
-                    self._audio_recorder
-                    and self._audio_recorder.started_at is not None
-                ):
-                    self._audio_offset = (
-                        self._audio_recorder.started_at - video_started_at
-                    )
-                self._start_time = video_started_at
-                self._pause_offset = 0.0
-                self._pause_start = 0.0
-                self._stop_requested = False
-                self._last_frame_data = None
-                self._is_paused = False
-                self._is_recording = True
-                return True
-            except (OSError, subprocess.SubprocessError) as e:
-                console.print(f"[red]Error starting Wayland recording: {e}[/red]")
+            self._wayland_segments = []
+            self._wayland_segment_index = 0
+            video_started_at = time.perf_counter()
+            if not self._start_wayland_segment():
                 self._discard_audio()
                 return False
+            if (
+                self._audio_recorder
+                and self._audio_recorder.started_at is not None
+            ):
+                self._audio_offset = (
+                    self._audio_recorder.started_at - video_started_at
+                )
+            self._start_time = video_started_at
+            self._pause_offset = 0.0
+            self._pause_start = 0.0
+            self._stop_requested = False
+            self._last_frame_data = None
+            self._is_paused = False
+            self._is_recording = True
+            return True
 
         if mss is None:
             console.print("[red]mss is not installed. Run: pip install mss[/red]")
@@ -655,70 +625,403 @@ class ScreenRecorder:
         console.print(f"[yellow]Muxing warning: {stderr[-500:]}[/yellow]")
         return video_only
 
-    def _set_wayland_paused(self, paused: bool) -> None:
-        """Suspend or resume the compositor capture process."""
-        process = self._wayland_process
-        if process is None or process.poll() is not None:
+    def _wayland_command(self, output_path: str) -> list[str]:
+        """Build the encoder command for one independently finalized segment."""
+        cmd = [
+            "wf-recorder",
+            "-y",
+            "-f",
+            output_path,
+            "-r",
+            str(self.config.fps),
+            "-c",
+            "libx264",
+            "-p",
+            f"crf={get_quality_crf(self.config.quality)}",
+            # Keep the compositor-driven capture path light enough for
+            # real-time 1080p recording, especially at 60 fps.
+            "-p",
+            "preset=ultrafast",
+            "-p",
+            "tune=zerolatency",
+            "-p",
+            "threads=1",
+            "-p",
+            "filter_threads=1",
+        ]
+        if self.region:
+            x, y, width, height = self.region
+            cmd.extend(["-g", f"{x},{y} {width}x{height}"])
+        return cmd
+
+    def _wayland_segment_path(self, index: int) -> str:
+        output = Path(self._video_only_path)
+        return str(
+            output.with_name(
+                f"{output.stem}_segment_{index:04d}{output.suffix or '.mp4'}"
+            )
+        )
+
+    def _start_wayland_segment(self) -> bool:
+        """Start a new wf-recorder process and its own timestamp timeline."""
+        if self._wayland_process is not None:
+            return False
+        segment_path = self._wayland_segment_path(self._wayland_segment_index)
+        process: Optional[subprocess.Popen] = None
+        try:
+            process = subprocess.Popen(
+                self._wayland_command(segment_path),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.25)
+            if process.poll() is not None:
+                console.print(
+                    "[red]wf-recorder could not start. Check compositor "
+                    "capture permissions and FFmpeg codecs.[/red]"
+                )
+                try:
+                    Path(segment_path).unlink()
+                except OSError:
+                    pass
+                return False
+        except (OSError, subprocess.SubprocessError) as e:
+            if process is not None:
+                self._signal_wayland_stop(process)
+                self._wait_wayland_process(process)
+            console.print(f"[red]Error starting Wayland recording: {e}[/red]")
+            return False
+
+        self._wayland_process = process
+        self._wayland_segments.append(segment_path)
+        self._wayland_segment_index += 1
+        return True
+
+    @staticmethod
+    def _signal_wayland_stop(process: subprocess.Popen) -> None:
+        """Ask wf-recorder to flush and finalize its current segment."""
+        if process.poll() is not None:
             return
         try:
-            os.kill(process.pid, signal.SIGSTOP if paused else signal.SIGCONT)
+            process.send_signal(signal.SIGINT)
         except OSError:
             pass
+
+    @staticmethod
+    def _wait_wayland_process(process: subprocess.Popen) -> None:
+        """Wait for a segment to finalize, killing only a stuck process."""
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            console.print(
+                "[yellow]wf-recorder did not finalize in time; "
+                "stopping the stuck segment.[/yellow]"
+            )
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _stop_wayland_segment(self) -> None:
+        process = self._wayland_process
+        self._wayland_process = None
+        if process is None:
+            return
+        self._signal_wayland_stop(process)
+        self._wait_wayland_process(process)
+
+    @staticmethod
+    def _wayland_stream_signature(path: str) -> Optional[tuple[object, ...]]:
+        """Return the stream properties which must match for packet copying."""
+        keys = (
+            "codec_name",
+            "width",
+            "height",
+            "pix_fmt",
+            "profile",
+            "level",
+            "r_frame_rate",
+            "avg_frame_rate",
+        )
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=" + ",".join(keys),
+                    "-of",
+                    "json",
+                    path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if result.returncode != 0:
+                return None
+            payload = json.loads(result.stdout)
+            streams = payload.get("streams", []) if isinstance(payload, dict) else []
+            if len(streams) != 1:
+                return None
+            return tuple(streams[0].get(key) for key in keys)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+            return None
+
+    def _wayland_segments_compatible(self, segments: list[str]) -> bool:
+        signatures = [self._wayland_stream_signature(segment) for segment in segments]
+        if any(signature is None for signature in signatures):
+            return False
+        return all(signature == signatures[0] for signature in signatures[1:])
+
+    def _reencode_wayland_segments(
+        self, segments: list[str], output: Path
+    ) -> bool:
+        """Fallback join which explicitly resets and concatenates timestamps."""
+        command = ["ffmpeg", "-y"]
+        filters: list[str] = []
+        fps = max(1, int(self.config.fps))
+        for index, segment in enumerate(segments):
+            command.extend(["-i", segment])
+            filters.append(
+                f"[{index}:v:0]setpts=PTS-STARTPTS,fps={fps}[v{index}]"
+            )
+        filters.append(
+            "".join(f"[v{index}]" for index in range(len(segments)))
+            + f"concat=n={len(segments)}:v=1:a=0[v]"
+        )
+        command.extend(
+            [
+                "-filter_complex",
+                ";".join(filters),
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-crf",
+                str(get_quality_crf(self.config.quality)),
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(output),
+            ]
+        )
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=120
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            console.print(f"[yellow]Could not re-encode Wayland segments: {e}[/yellow]")
+            return False
+        if result.returncode != 0:
+            stderr = getattr(result, "stderr", "") or ""
+            console.print(
+                f"[yellow]Could not re-encode Wayland segments: {stderr[-500:]}[/yellow]"
+            )
+            return False
+        return True
+
+    def _finalize_wayland_segments(self) -> bool:
+        """Join finalized segments without carrying their old timestamps.
+
+        Each wf-recorder process starts its video timestamps at zero.  The
+        concat demuxer offsets those timelines while copying the encoded
+        packets, avoiding both a compositor-clock gap and another generation
+        of H.264 encoding.  A timestamp-normalizing re-encode is used when
+        stream formats differ or packet copying is rejected by FFmpeg.
+        """
+        segments: list[str] = []
+        for segment in self._wayland_segments:
+            path = Path(segment)
+            try:
+                if path.exists() and path.stat().st_size > 0:
+                    segments.append(segment)
+            except OSError:
+                pass
+
+        if not segments:
+            console.print("[red]No finalized Wayland video segments were found.[/red]")
+            return False
+
+        output = Path(self._video_only_path)
+        if len(segments) == 1:
+            segment = Path(segments[0])
+            try:
+                if segment.resolve() != output.resolve():
+                    segment.replace(output)
+            except OSError as e:
+                console.print(f"[yellow]Could not finalize Wayland video: {e}[/yellow]")
+                return False
+            return output.exists()
+
+        list_path = output.with_name(output.stem + "_concat.txt")
+        joined_path = output.with_name(output.stem + "_joined.mp4")
+        joined = False
+        can_copy = self._wayland_segments_compatible(segments)
+        try:
+            if can_copy:
+                with list_path.open("w", encoding="utf-8") as list_file:
+                    for segment in segments:
+                        # The concat demuxer uses shell-like quoting for its list
+                        # entries.  Absolute paths keep the list independent of
+                        # FFmpeg's working directory.
+                        escaped = str(Path(segment).resolve()).replace("'", "'\\''")
+                        list_file.write(f"file '{escaped}'\n")
+
+                result = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(list_path),
+                        "-map",
+                        "0:v:0",
+                        "-c:v",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        str(joined_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                joined = result.returncode == 0
+                if not joined:
+                    stderr = getattr(result, "stderr", "") or ""
+                    console.print(
+                        "[dim]Packet concat failed; trying a timestamp-normalizing "
+                        f"re-encode: {stderr[-300:]}[/dim]"
+                    )
+                    joined = self._reencode_wayland_segments(segments, joined_path)
+            else:
+                console.print(
+                    "[dim]Segment formats differ; using timestamp-normalizing "
+                    "re-encode.[/dim]"
+                )
+                joined = self._reencode_wayland_segments(segments, joined_path)
+        except (OSError, subprocess.SubprocessError) as e:
+            console.print(f"[yellow]Could not join Wayland segments: {e}[/yellow]")
+            return False
+        finally:
+            try:
+                list_path.unlink()
+            except OSError:
+                pass
+
+        if not joined:
+            try:
+                joined_path.unlink()
+            except OSError:
+                pass
+            return False
+
+        try:
+            joined_path.replace(output)
+        except OSError as e:
+            console.print(f"[yellow]Could not finalize Wayland video: {e}[/yellow]")
+            return False
+
+        for segment in segments:
+            try:
+                Path(segment).unlink()
+            except OSError:
+                pass
+        return True
 
     def pause(self) -> None:
         """Toggle pause state and synchronize audio and video.
 
-        On resume, audio is restarted while video is still paused. This keeps
-        a slow audio-device restart from becoming an A/V offset. On pause,
-        Wayland video is suspended before potentially blocking audio shutdown.
+        X11 keeps its existing frame timeline.  Wayland instead finalizes a
+        segment at pause and starts a fresh segment at resume, so the encoder
+        never has to cross a SIGSTOP/SIGCONT compositor timestamp gap.
         """
         if not self._is_recording or self._stop_requested:
             return
         with self._lock:
             if self._stop_requested:
                 return
+            wayland = self._wayland_process is not None or bool(
+                self._wayland_segments
+            )
             if self._is_paused:
+                # Keep the existing audio ordering: audio is restarted while
+                # the recorder's public state is still paused.
                 if self._audio_recorder:
                     self._audio_recorder.pause()
                 now = time.perf_counter()
-                self._pause_offset += now - self._pause_start
+                pause_duration = now - self._pause_start
+                self._pause_offset += pause_duration
                 self._is_paused = False
-                # Remove the paused interval from the wall-clock frame
-                # timeline so pause/resume does not create a burst of
-                # duplicated frames for the time spent paused.
-                self._capture_start_time += now - self._pause_start
-                self._set_wayland_paused(False)
+                # Remove the paused interval from the X11 wall-clock frame
+                # timeline so pause/resume does not create duplicated frames.
+                if not wayland:
+                    self._capture_start_time += pause_duration
+                if wayland and not self._start_wayland_segment():
+                    # The audio toggle above resumed audio and the public
+                    # state briefly became active.  Roll both back if the
+                    # replacement segment could not be started.
+                    self._pause_offset -= pause_duration
+                    self._pause_start = now
+                    self._is_paused = True
+                    if self._audio_recorder:
+                        self._audio_recorder.pause()
+                    self._error = "Could not restart Wayland video capture."
+                    return
             else:
                 self._pause_start = time.perf_counter()
                 self._is_paused = True
-                self._set_wayland_paused(True)
+                process = self._wayland_process if wayland else None
+                if process is not None:
+                    # Signal first, then stop audio without waiting for the
+                    # encoder.  This prevents encoder finalization from adding
+                    # paused samples to the audio file.
+                    self._signal_wayland_stop(process)
                 if self._audio_recorder:
                     self._audio_recorder.pause()
+                if process is not None:
+                    self._wait_wayland_process(process)
+                    self._wayland_process = None
 
     def stop(self) -> Optional[str]:
         """Stop recording and finalize the output file."""
         with self._lock:
+            wayland = self._wayland_process is not None or bool(
+                self._wayland_segments
+            )
             self._stop_requested = True
             stop_time = time.perf_counter()
             # Wayland has no Python capture thread to drain. X11 keeps its
             # recording flag set until the capture thread and final drain are
             # finished, so _write_frame() can flush the remaining CFR frames.
-            if self._wayland_process:
+            if wayland:
                 self._is_recording = False
 
-        if self._wayland_process:
-            process = self._wayland_process
-            if process.poll() is None:
-                try:
-                    # A paused wf-recorder must be continued before it can
-                    # finalize its MP4.
-                    os.kill(process.pid, signal.SIGCONT)
-                    process.send_signal(signal.SIGINT)
-                    process.wait(timeout=30)
-                except (OSError, subprocess.TimeoutExpired):
-                    process.kill()
-                    process.wait()
-            self._wayland_process = None
+        if wayland:
+            self._stop_wayland_segment()
         else:
             if self._thread and self._thread.is_alive():
                 self._thread.join(timeout=30)
@@ -764,7 +1067,34 @@ class ScreenRecorder:
             audio_path = self._audio_recorder.stop()
             self._audio_recorder = None
 
+        wayland_finalized = False
+        if wayland:
+            wayland_finalized = self._finalize_wayland_segments()
+            if wayland_finalized:
+                self._wayland_segments = []
+
         self._is_paused = False
+        if wayland and not wayland_finalized:
+            # Do not discard the only recoverable video if FFmpeg cannot join
+            # the segments.  Return the newest nonempty segment, muxing audio
+            # with it when possible, rather than reporting a missing output.
+            fallback: Optional[str] = None
+            for segment in reversed(self._wayland_segments):
+                try:
+                    if Path(segment).exists() and Path(segment).stat().st_size > 0:
+                        fallback = segment
+                        break
+                except OSError:
+                    continue
+            if fallback is not None:
+                console.print(
+                    "[yellow]Segments could not be joined; "
+                    "returning the newest recoverable segment.[/yellow]"
+                )
+                if audio_path and Path(audio_path).exists():
+                    return self._mux_audio(fallback, audio_path)
+                return fallback
+
         if (
             audio_path
             and Path(audio_path).exists()
