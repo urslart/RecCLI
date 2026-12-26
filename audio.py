@@ -9,6 +9,7 @@ The temporary WAV files are mixed and converted to the requested output
 format with FFmpeg when the recording stops.
 """
 
+import math
 import os
 import queue
 import shutil
@@ -163,6 +164,12 @@ class _WavWriter(threading.Thread):
         self.samplerate = samplerate
         self.channels = channels
         self.frames_written = 0
+        # Successfully queued frames include blocks still waiting in the
+        # writer queue, which is important when estimating capture start time.
+        self.frames_queued = 0
+        # SoundDevice can provide the wall-clock time of the first sample.
+        # This is more accurate than inferring it from when the file was seen.
+        self.capture_started_at: Optional[float] = None
         self.error: Optional[BaseException] = None
         self._queue: queue.Queue[object] = queue.Queue(maxsize=1024)
         self._warned_full = False
@@ -190,10 +197,15 @@ class _WavWriter(threading.Thread):
         except Exception as e:  # pragma: no cover - filesystem/device errors
             self.error = e
 
-    def write(self, data: np.ndarray) -> None:
+    def write(
+        self, data: np.ndarray, capture_started_at: Optional[float] = None
+    ) -> None:
         """Queue a block of audio. Drops the block if the writer is behind."""
         try:
             self._queue.put(data, timeout=1.0)
+            self.frames_queued += len(data)
+            if capture_started_at is not None and self.capture_started_at is None:
+                self.capture_started_at = capture_started_at
         except queue.Full:
             if not self._warned_full:
                 self._warned_full = True
@@ -234,10 +246,15 @@ class AudioRecorder:
         output_path: str,
         record_system: bool = False,
         record_mic: bool = False,
+        align_source_start_times: bool = False,
     ) -> None:
         self.output_path = output_path
         self.record_system = record_system
         self.record_mic = record_mic
+        # Wayland muxes independent segment WAVs and needs each input aligned
+        # to its measured capture start.  Keep the original behavior for
+        # audio-only and X11 recordings.
+        self.align_source_start_times = align_source_start_times
 
         self._is_recording = False
         self._is_paused = False
@@ -263,14 +280,17 @@ class AudioRecorder:
         self._mic_wav_path = str(Path(output_path).with_suffix(".mic.wav"))
 
         self.started_at: Optional[float] = None
-        # Set by wait_for_capture() when the first audio block is observable.
+        # Set from the first captured sample (or its readiness fallback).
         # This is used for Wayland segment alignment; X11 keeps started_at.
         self.capture_started_at: Optional[float] = None
+        self.system_capture_started_at: Optional[float] = None
+        self.mic_capture_started_at: Optional[float] = None
         self._start_time: float = 0.0
         self._pause_offset: float = 0.0
         self._pause_start: float = 0.0
         self._error: Optional[str] = None
         self._warned_status = False
+        self._capture_clock_offsets: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Capture callbacks
@@ -280,27 +300,82 @@ class AudioRecorder:
             self._warned_status = True
             console.print(f"[yellow]Audio device status: {status}[/yellow]")
 
+    def _capture_start_time(
+        self, source: str, time_info: object
+    ) -> Optional[float]:
+        """Convert PortAudio's first-sample ADC time to ``perf_counter`` time.
+
+        PortAudio stream clocks have an unspecified origin, but their rate is
+        monotonic.  Calibrate the stream clock once against the wall clock at
+        the first callback, then use ``inputBufferAdcTime`` for the first
+        sample instead of treating the callback/file observation time as the
+        beginning of the captured audio.
+        """
+        current_time = getattr(time_info, "currentTime", None)
+        adc_time = getattr(time_info, "inputBufferAdcTime", None)
+        try:
+            current_value = float(current_time)
+            adc_value = float(adc_time)
+        except (TypeError, ValueError):
+            return None
+        if (
+            not math.isfinite(current_value)
+            or not math.isfinite(adc_value)
+            or adc_value <= 0
+            or current_value < adc_value
+        ):
+            return None
+        now = time.perf_counter()
+        offset = self._capture_clock_offsets.get(source)
+        if offset is None:
+            offset = now - current_value
+            self._capture_clock_offsets[source] = offset
+        started_at = adc_value + offset
+        return started_at if math.isfinite(started_at) else None
+
     def _system_callback(
         self, indata: np.ndarray, frames: int, time_info: object, status: object
     ) -> None:
         """Callback for system audio capture."""
         self._report_status(status)
+        capture_started_at = self._capture_start_time("system", time_info)
         with self._lock:
             if not self._is_recording or self._is_paused:
                 return
             if self._system_writer is not None:
-                self._system_writer.write(indata.copy())
+                self._system_writer.write(
+                    indata.copy(), capture_started_at=capture_started_at
+                )
+                writer_start = getattr(
+                    self._system_writer, "capture_started_at", None
+                )
+                if (
+                    writer_start is not None
+                    and self.system_capture_started_at is None
+                ):
+                    self.system_capture_started_at = writer_start
 
     def _mic_callback(
         self, indata: np.ndarray, frames: int, time_info: object, status: object
     ) -> None:
         """Callback for microphone capture."""
         self._report_status(status)
+        capture_started_at = self._capture_start_time("mic", time_info)
         with self._lock:
             if not self._is_recording or self._is_paused:
                 return
             if self._mic_writer is not None:
-                self._mic_writer.write(indata.copy())
+                self._mic_writer.write(
+                    indata.copy(), capture_started_at=capture_started_at
+                )
+                writer_start = getattr(
+                    self._mic_writer, "capture_started_at", None
+                )
+                if (
+                    writer_start is not None
+                    and self.mic_capture_started_at is None
+                ):
+                    self.mic_capture_started_at = writer_start
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -402,6 +477,9 @@ class AudioRecorder:
         self._error = None
         self.started_at = None
         self.capture_started_at = None
+        self.system_capture_started_at = None
+        self.mic_capture_started_at = None
+        self._capture_clock_offsets = {}
 
         try:
             if self.record_system and self._pw_monitor:
@@ -568,8 +646,8 @@ class AudioRecorder:
             self._set_pipewire_paused(False)
 
     @staticmethod
-    def _wav_has_audio(path: str) -> bool:
-        """Return whether a WAV file has data beyond its RIFF headers."""
+    def _wav_capture_duration(path: str) -> Optional[float]:
+        """Estimate the duration of PCM data currently present in a WAV."""
         try:
             with open(path, "rb") as source:
                 header = source.read(4096)
@@ -578,29 +656,73 @@ class AudioRecorder:
                 or header[:4] != b"RIFF"
                 or header[8:12] != b"WAVE"
             ):
-                return False
+                return None
+            byte_rate = 0
             offset = 12
             while offset + 8 <= len(header):
+                chunk_id = header[offset : offset + 4]
                 chunk_size = int.from_bytes(
                     header[offset + 4 : offset + 8], "little"
                 )
-                if header[offset : offset + 4] == b"data":
-                    return Path(path).stat().st_size > offset + 8
-                offset += 8 + chunk_size + (chunk_size & 1)
-            return False
+                data_offset = offset + 8
+                if (
+                    chunk_id == b"fmt "
+                    and chunk_size >= 16
+                    and data_offset + 16 <= len(header)
+                ):
+                    byte_rate = int.from_bytes(
+                        header[data_offset + 8 : data_offset + 12], "little"
+                    )
+                    if byte_rate == 0:
+                        channels = int.from_bytes(
+                            header[data_offset + 2 : data_offset + 4], "little"
+                        )
+                        sample_rate = int.from_bytes(
+                            header[data_offset + 4 : data_offset + 8], "little"
+                        )
+                        bits = int.from_bytes(
+                            header[data_offset + 14 : data_offset + 16], "little"
+                        )
+                        byte_rate = channels * sample_rate * max(1, bits // 8)
+                if chunk_id == b"data":
+                    # A recording WAV can have a placeholder or stale data
+                    # length until it is closed.  The data chunk is the last
+                    # chunk written by parec, so the file size is the useful
+                    # observation while capture is still in progress.
+                    available = max(0, Path(path).stat().st_size - data_offset)
+                    if available <= 0 or byte_rate <= 0:
+                        return None
+                    return available / byte_rate
+                offset = data_offset + chunk_size + (chunk_size & 1)
+            return None
         except (OSError, ValueError):
-            return False
+            return None
+
+    @staticmethod
+    def _wav_has_audio(path: str) -> bool:
+        return AudioRecorder._wav_capture_duration(path) is not None
+
+    @staticmethod
+    def _writer_capture_duration(writer: object) -> Optional[float]:
+        frames = max(
+            getattr(writer, "frames_queued", 0),
+            getattr(writer, "frames_written", 0),
+        )
+        sample_rate = getattr(writer, "samplerate", 0)
+        if frames and sample_rate:
+            return frames / sample_rate
+        return None
 
     @staticmethod
     def _writer_has_frames(writer: object) -> bool:
-        return bool(getattr(writer, "frames_written", 0))
+        return AudioRecorder._writer_capture_duration(writer) is not None
 
-    def wait_for_capture(self, timeout: float = 2.0) -> Optional[float]:
-        """Wait for the first observable audio block and timestamp it.
+    def wait_for_capture(self, timeout: float = 5.0) -> Optional[float]:
+        """Wait for audio data and estimate its first sample's start time.
 
-        PipeWire can take time to open a monitor and flush its first WAV
-        block.  The returned timestamp describes observed capture readiness,
-        rather than an arbitrary fixed startup correction.
+        SoundDevice callbacks provide ADC timestamps when available.  PipeWire
+        uses a WAV instead, so its buffered PCM duration is used as a fallback;
+        the returned timestamp is not merely the time the file was observed.
         """
         if self.capture_started_at is not None:
             return self.capture_started_at
@@ -608,17 +730,63 @@ class AudioRecorder:
             return None
         deadline = time.perf_counter() + max(0.0, timeout)
         while True:
-            source_checks = []
+            source_count = 0
+            starts: dict[str, float] = {}
+            durations: dict[str, float] = {}
+
+            def add_start(source: str, value: object) -> bool:
+                try:
+                    start = float(value)
+                except (TypeError, ValueError):
+                    return False
+                if not math.isfinite(start):
+                    return False
+                starts[source] = start
+                return True
+
             if self.record_system and self._system_writer is None:
-                source_checks.append(self._wav_has_audio(self._pw_wav_path))
+                source_count += 1
+                if not add_start(
+                    "system", self.system_capture_started_at
+                ):
+                    duration = self._wav_capture_duration(self._pw_wav_path)
+                    if duration is not None:
+                        durations["system"] = duration
             if self._system_writer is not None:
-                source_checks.append(
-                    self._writer_has_frames(self._system_writer)
-                )
+                source_count += 1
+                writer = self._system_writer
+                if not add_start(
+                    "system", getattr(writer, "capture_started_at", None)
+                ) and not add_start(
+                    "system", self.system_capture_started_at
+                ):
+                    duration = self._writer_capture_duration(writer)
+                    if duration is not None:
+                        durations["system"] = duration
             if self._mic_writer is not None:
-                source_checks.append(self._writer_has_frames(self._mic_writer))
-            if source_checks and all(source_checks):
-                self.capture_started_at = time.perf_counter()
+                source_count += 1
+                writer = self._mic_writer
+                if not add_start(
+                    "mic", getattr(writer, "capture_started_at", None)
+                ) and not add_start("mic", self.mic_capture_started_at):
+                    duration = self._writer_capture_duration(writer)
+                    if duration is not None:
+                        durations["mic"] = duration
+
+            if source_count and len(starts) + len(durations) == source_count:
+                now = time.perf_counter()
+                for source, duration in durations.items():
+                    # If no device timestamp is available, the WAV/writer
+                    # contains audio captured before it became observable.
+                    # Subtract that duration to estimate the first sample's
+                    # wall-clock time, not the flush time.
+                    starts[source] = max(0.0, now - duration)
+                for source, started_at in starts.items():
+                    if source == "system":
+                        self.system_capture_started_at = started_at
+                    else:
+                        self.mic_capture_started_at = started_at
+                self.capture_started_at = min(starts.values())
                 return self.capture_started_at
             if self._pw_process is not None and self._pw_process.poll() is not None:
                 return None
@@ -702,14 +870,17 @@ class AudioRecorder:
         mic_wav = Path(self._mic_wav_path)
 
         inputs = []
+        input_starts: list[Optional[float]] = []
         if system_wav.exists() and system_wav.stat().st_size > 0:
             inputs.append(system_wav)
+            input_starts.append(self.system_capture_started_at)
         if (
             self.record_mic
             and mic_wav.exists()
             and mic_wav.stat().st_size > 0
         ):
             inputs.append(mic_wav)
+            input_starts.append(self.mic_capture_started_at)
 
         if not inputs:
             console.print("[yellow]No audio data was captured.[/yellow]")
@@ -721,12 +892,44 @@ class AudioRecorder:
 
         if len(inputs) == 2:
             # Force both inputs to the same rate/layout, then mix without
-            # truncating either source (duration=longest).
+            # truncating either source (duration=longest).  Wayland records
+            # each source's measured start, so delay the later source rather
+            # than incorrectly aligning both WAV timelines at zero.
+            if self.align_source_start_times and all(
+                start is not None for start in input_starts
+            ):
+                reference = min(
+                    start for start in input_starts if start is not None
+                )
+                filters = []
+                for index, start in enumerate(input_starts):
+                    delay_ms = (
+                        max(0, int(round((start - reference) * 1000)))
+                        if start is not None
+                        else 0
+                    )
+                    chain = (
+                        f"[{index}:a]"
+                        "aformat=sample_rates=48000:channel_layouts=stereo"
+                    )
+                    if delay_ms:
+                        chain += f",adelay={delay_ms}:all=1"
+                    chain += f",asetpts=PTS-STARTPTS[a{index}]"
+                    filters.append(chain)
+                filters.append(
+                    "[a0][a1]amix=inputs=2:duration=longest:normalize=0[a]"
+                )
+                filter_graph = ";".join(filters)
+            else:
+                # Non-Wayland callers retain their original mixing behavior.
+                filter_graph = (
+                    "[0:a]aformat=sample_rates=48000:channel_layouts=stereo[a0];"
+                    "[1:a]aformat=sample_rates=48000:channel_layouts=stereo[a1];"
+                    "[a0][a1]amix=inputs=2:duration=longest:normalize=0[a]"
+                )
             cmd += [
                 "-filter_complex",
-                "[0:a]aformat=sample_rates=48000:channel_layouts=stereo[a0];"
-                "[1:a]aformat=sample_rates=48000:channel_layouts=stereo[a1];"
-                "[a0][a1]amix=inputs=2:duration=longest:normalize=0[a]",
+                filter_graph,
                 "-map",
                 "[a]",
             ]

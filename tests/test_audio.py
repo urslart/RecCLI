@@ -220,6 +220,80 @@ class CaptureReadinessTests(unittest.TestCase):
             self.assertIsNotNone(observed)
             self.assertEqual(recorder.capture_started_at, observed)
 
+    def test_sounddevice_callback_uses_first_sample_adc_time(self):
+        recorder = audio.AudioRecorder("unused.wav", record_mic=True)
+        recorder._is_recording = True
+        writer = audio._WavWriter("unused.wav", 48000, 1)
+        recorder._mic_writer = writer
+        first_time = SimpleNamespace(
+            currentTime=100.0, inputBufferAdcTime=99.75
+        )
+        second_time = SimpleNamespace(
+            currentTime=101.0, inputBufferAdcTime=100.75
+        )
+        with patch("audio.time.perf_counter", side_effect=[101.0, 102.0]):
+            recorder._mic_callback(
+                np.zeros((1, 1), dtype="float32"), 1, first_time, None
+            )
+            recorder._mic_callback(
+                np.zeros((1, 1), dtype="float32"), 1, second_time, None
+            )
+        self.assertAlmostEqual(writer.capture_started_at, 100.75)
+        self.assertAlmostEqual(recorder.mic_capture_started_at, 100.75)
+        with patch("audio.time.perf_counter", return_value=103.0):
+            observed = recorder.wait_for_capture(timeout=0)
+        self.assertAlmostEqual(observed, 100.75)
+
+    def test_wait_for_capture_subtracts_buffered_wav_duration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "buffered.wav")
+            with wave.open(path, "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(48000)
+                output.writeframes(b"\0\0" * 24000)
+            recorder = audio.AudioRecorder(path, record_system=True)
+            recorder._is_recording = True
+            recorder._pw_wav_path = path
+            with patch("audio.time.perf_counter", return_value=100.0):
+                observed = recorder.wait_for_capture(timeout=0)
+            self.assertAlmostEqual(observed, 99.5)
+
+    def test_writer_duration_includes_queued_frames(self):
+        writer = audio._WavWriter("unused.wav", 48000, 1)
+        writer.frames_queued = 24000
+        writer.frames_written = 1000
+        self.assertEqual(audio.AudioRecorder._writer_capture_duration(writer), 0.5)
+
+    def test_microphone_writer_uses_queued_capture_duration(self):
+        recorder = audio.AudioRecorder("unused.wav", record_mic=True)
+        recorder._is_recording = True
+        recorder._mic_writer = SimpleNamespace(
+            frames_queued=24000,
+            frames_written=1000,
+            samplerate=48000,
+        )
+        with patch("audio.time.perf_counter", return_value=100.0):
+            observed = recorder.wait_for_capture(timeout=0)
+        self.assertAlmostEqual(observed, 99.5)
+
+    def test_wait_for_capture_tracks_each_source_start(self):
+        recorder = audio.AudioRecorder(
+            "unused.wav", record_system=True, record_mic=True
+        )
+        recorder._is_recording = True
+        recorder._system_writer = SimpleNamespace(
+            frames_queued=48000, frames_written=1000, samplerate=48000
+        )
+        recorder._mic_writer = SimpleNamespace(
+            frames_queued=24000, frames_written=1000, samplerate=48000
+        )
+        with patch("audio.time.perf_counter", return_value=100.0):
+            observed = recorder.wait_for_capture(timeout=0)
+        self.assertEqual(recorder.system_capture_started_at, 99.0)
+        self.assertEqual(recorder.mic_capture_started_at, 99.5)
+        self.assertEqual(observed, 99.0)
+
     def test_wait_for_capture_times_out_without_audio(self):
         with tempfile.TemporaryDirectory() as tmp:
             recorder = audio.AudioRecorder(
@@ -303,6 +377,46 @@ class FinalizeTests(unittest.TestCase):
             self.assertEqual(result, output)
             cmd = run.call_args[0][0]
             self.assertIn("amix=inputs=2:duration=longest", " ".join(cmd))
+
+    def test_two_inputs_align_measured_source_start_times(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = str(Path(tmp) / "out.wav")
+            recorder = audio.AudioRecorder(
+                output,
+                record_system=True,
+                record_mic=True,
+                align_source_start_times=True,
+            )
+            Path(recorder._pw_wav_path).write_bytes(b"RIFFsystem")
+            Path(recorder._mic_wav_path).write_bytes(b"RIFFmic")
+            recorder.system_capture_started_at = 100.0
+            recorder.mic_capture_started_at = 100.5
+            with patch.object(
+                audio.subprocess, "run", return_value=self._Result
+            ) as run:
+                recorder._finalize()
+            command = run.call_args[0][0]
+            filter_graph = command[command.index("-filter_complex") + 1]
+            self.assertIn("adelay=500:all=1", filter_graph)
+            self.assertIn("amix=inputs=2", filter_graph)
+
+    def test_default_mixing_preserves_existing_timeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = str(Path(tmp) / "out.wav")
+            recorder = audio.AudioRecorder(
+                output, record_system=True, record_mic=True
+            )
+            Path(recorder._pw_wav_path).write_bytes(b"RIFFsystem")
+            Path(recorder._mic_wav_path).write_bytes(b"RIFFmic")
+            recorder.system_capture_started_at = 100.0
+            recorder.mic_capture_started_at = 100.5
+            with patch.object(
+                audio.subprocess, "run", return_value=self._Result
+            ) as run:
+                recorder._finalize()
+            command = run.call_args[0][0]
+            filter_graph = command[command.index("-filter_complex") + 1]
+            self.assertNotIn("adelay", filter_graph)
 
     def test_no_audio_returns_none(self):
         with tempfile.TemporaryDirectory() as tmp:

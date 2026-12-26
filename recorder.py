@@ -174,6 +174,7 @@ class ScreenRecorder:
             output_path=self._wayland_audio_segment_path(index),
             record_system=self.record_system_audio,
             record_mic=self.record_mic,
+            align_source_start_times=True,
         )
 
     def _query_monitor_size(self) -> Optional[tuple[int, int]]:
