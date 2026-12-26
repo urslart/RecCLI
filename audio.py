@@ -787,6 +787,13 @@ class AudioRecorder:
                     else:
                         self.mic_capture_started_at = started_at
                 self.capture_started_at = min(starts.values())
+                if os.environ.get("RECCLI_TIMING_DEBUG"):
+                    console.print(
+                        "[dim]TIMING audio observation="
+                        f"{now:.6f} started_at={self.started_at} "
+                        f"sources={starts} durations={durations} "
+                        f"selected={self.capture_started_at:.6f}[/dim]"
+                    )
                 return self.capture_started_at
             if self._pw_process is not None and self._pw_process.poll() is not None:
                 return None

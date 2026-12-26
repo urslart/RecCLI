@@ -786,6 +786,12 @@ class ScreenRecorder:
             offset = record.video_start - audio_started_at
             if not math.isfinite(offset):
                 offset = 0.0
+            if os.environ.get("RECCLI_TIMING_DEBUG"):
+                console.print(
+                    "[dim]TIMING mux segment="
+                    f"{index} offset={offset:.6f} duration={duration:.6f}"
+                    "[/dim]"
+                )
 
             chain = (
                 f"[{input_index}:a]"
@@ -940,6 +946,12 @@ class ScreenRecorder:
         self._wayland_segment_records.append(record)
         self._wayland_current_record = record
         self._wayland_segment_index += 1
+        if os.environ.get("RECCLI_TIMING_DEBUG"):
+            console.print(
+                "[dim]TIMING video segment="
+                f"{self._wayland_segment_index - 1} launch={record.video_start:.6f} "
+                f"audio={record.audio_started_at}[/dim]"
+            )
         return True
 
     @staticmethod
@@ -994,6 +1006,12 @@ class ScreenRecorder:
         if not math.isfinite(duration_value) or duration_value <= 0:
             duration_value = max(0.001, video_end - record.video_start)
         record.duration = duration_value
+        if os.environ.get("RECCLI_TIMING_DEBUG"):
+            console.print(
+                "[dim]TIMING video end="
+                f"{video_end:.6f} duration={duration_value:.6f} "
+                f"start={record.video_start:.6f}[/dim]"
+            )
         self._wayland_current_record = None
 
     @staticmethod
