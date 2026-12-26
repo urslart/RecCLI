@@ -18,6 +18,7 @@ import signal
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -33,6 +34,18 @@ from config import Config
 from utils import get_quality_crf, get_quality_preset
 
 console = Console()
+
+
+@dataclass
+class _WaylandSegmentRecord:
+    """Timing metadata used to align one video segment with its audio range."""
+
+    path: str
+    video_start: float
+    audio_wall_start: float
+    audio_start: float
+    audio_end: float = 0.0
+    duration: float = 0.0
 
 
 class ScreenRecorder:
@@ -70,6 +83,9 @@ class ScreenRecorder:
         self._wayland_process: Optional[subprocess.Popen] = None
         self._wayland_segments: list[str] = []
         self._wayland_segment_index = 0
+        self._wayland_segment_records: list[_WaylandSegmentRecord] = []
+        self._wayland_current_record: Optional[_WaylandSegmentRecord] = None
+        self._wayland_joined_segment_paths: list[str] = []
         self._wayland_capture = bool(os.environ.get("WAYLAND_DISPLAY"))
         self._audio_offset: float = 0.0
         self._error: Optional[str] = None
@@ -241,6 +257,13 @@ class ScreenRecorder:
 
         return True
 
+    def _audio_elapsed(self) -> float:
+        """Return the audio active-time position when it is available."""
+        if self._audio_recorder is None:
+            return 0.0
+        value = getattr(self._audio_recorder, "elapsed_time", 0.0)
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
     def _start_audio(self) -> bool:
         """Start the audio recorder, disabling it if it fails to start."""
         if self._audio_recorder is None:
@@ -273,8 +296,20 @@ class ScreenRecorder:
             )
             self._wayland_segments = []
             self._wayland_segment_index = 0
+            self._wayland_segment_records = []
+            self._wayland_current_record = None
+            self._wayland_joined_segment_paths = []
             video_started_at = time.perf_counter()
-            if not self._start_wayland_segment():
+            audio_wall_start = (
+                self._audio_recorder.started_at
+                if self._audio_recorder and self._audio_recorder.started_at is not None
+                else video_started_at
+            )
+            if not self._start_wayland_segment(
+                video_start=video_started_at,
+                audio_wall_start=audio_wall_start,
+                audio_start=0.0,
+            ):
                 self._discard_audio()
                 return False
             if (
@@ -625,6 +660,105 @@ class ScreenRecorder:
         console.print(f"[yellow]Muxing warning: {stderr[-500:]}[/yellow]")
         return video_only
 
+    def _mux_wayland_audio(self, video_only: str, audio_path: str) -> str:
+        """Align each Wayland segment's audio range before joining the audio.
+
+        AudioRecorder already removes paused intervals from its WAV timeline.
+        These per-segment ranges let us correct the small start-up differences
+        between a resumed audio device and a new wf-recorder process without
+        changing the audio backend or applying a fixed offset.
+        """
+        records = self._wayland_segment_records
+        if len(records) < 2 or any(
+            not math.isfinite(record.duration)
+            or record.duration <= 0
+            or not math.isfinite(record.audio_start)
+            or not math.isfinite(record.audio_end)
+            or record.audio_end < record.audio_start
+            or not math.isfinite(record.video_start)
+            or not math.isfinite(record.audio_wall_start)
+            for record in records
+        ):
+            return self._mux_audio(video_only, audio_path)
+
+        count = len(records)
+        filters = [
+            f"[1:a]asplit={count}"
+            + "".join(f"[ain{index}]" for index in range(count))
+        ]
+        for index, record in enumerate(records):
+            offset = record.video_start - record.audio_wall_start
+            if not math.isfinite(offset):
+                return self._mux_audio(video_only, audio_path)
+            chain = (
+                f"[ain{index}]atrim=start={record.audio_start:.6f}:"
+                f"end={record.audio_end:.6f},asetpts=PTS-STARTPTS"
+            )
+            if offset > 0:
+                # Audio started before this video segment; discard the samples
+                # which preceded the video's start.
+                chain += f",atrim=start={offset:.6f},asetpts=PTS-STARTPTS"
+            elif offset < 0:
+                # Audio started after this video segment; insert only the
+                # measured silence needed to cover the initial video frames.
+                delay_ms = max(0, int(round(-offset * 1000)))
+                chain += f",adelay={delay_ms}:all=1,asetpts=PTS-STARTPTS"
+            chain += (
+                f",apad,atrim=duration={record.duration:.6f},"
+                f"asetpts=PTS-STARTPTS[a{index}]"
+            )
+            filters.append(chain)
+
+        filters.append(
+            "".join(f"[a{index}]" for index in range(count))
+            + f"concat=n={count}:v=0:a=1[a]"
+        )
+        total_duration = sum(record.duration for record in records)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            video_only,
+            "-i",
+            audio_path,
+            "-filter_complex",
+            ";".join(filters),
+            "-map",
+            "0:v:0",
+            "-map",
+            "[a]",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-t",
+            f"{total_duration:.6f}",
+            self.output_path,
+        ]
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=120
+            )
+        except Exception as e:
+            console.print(f"[yellow]Segment audio muxing error: {e}[/yellow]")
+            return video_only
+
+        if result.returncode == 0:
+            for temp in (video_only, audio_path):
+                try:
+                    Path(temp).unlink()
+                except OSError:
+                    pass
+            return self.output_path
+
+        stderr = getattr(result, "stderr", "") or ""
+        console.print(f"[yellow]Segment audio muxing warning: {stderr[-500:]}[/yellow]")
+        return video_only
+
     def _wayland_command(self, output_path: str) -> list[str]:
         """Build the encoder command for one independently finalized segment."""
         cmd = [
@@ -662,7 +796,13 @@ class ScreenRecorder:
             )
         )
 
-    def _start_wayland_segment(self) -> bool:
+    def _start_wayland_segment(
+        self,
+        *,
+        video_start: Optional[float] = None,
+        audio_wall_start: Optional[float] = None,
+        audio_start: float = 0.0,
+    ) -> bool:
         """Start a new wf-recorder process and its own timestamp timeline."""
         if self._wayland_process is not None:
             return False
@@ -693,8 +833,19 @@ class ScreenRecorder:
             console.print(f"[red]Error starting Wayland recording: {e}[/red]")
             return False
 
+        now = time.perf_counter()
+        record = _WaylandSegmentRecord(
+            path=segment_path,
+            video_start=video_start if video_start is not None else now,
+            audio_wall_start=(
+                audio_wall_start if audio_wall_start is not None else now
+            ),
+            audio_start=audio_start,
+        )
         self._wayland_process = process
         self._wayland_segments.append(segment_path)
+        self._wayland_segment_records.append(record)
+        self._wayland_current_record = record
         self._wayland_segment_index += 1
         return True
 
@@ -736,6 +887,22 @@ class ScreenRecorder:
             return
         self._signal_wayland_stop(process)
         self._wait_wayland_process(process)
+
+    def _record_wayland_segment_end(self, video_end: float, audio_end: float) -> None:
+        """Complete the timing record for the current Wayland segment."""
+        record = self._wayland_current_record
+        if record is None:
+            return
+        record.audio_end = audio_end
+        duration = self._get_video_duration(record.path)
+        try:
+            duration_value = float(duration) if duration is not None else 0.0
+        except (TypeError, ValueError):
+            duration_value = 0.0
+        if not math.isfinite(duration_value) or duration_value <= 0:
+            duration_value = max(0.001, video_end - record.video_start)
+        record.duration = duration_value
+        self._wayland_current_record = None
 
     @staticmethod
     def _wayland_stream_signature(path: str) -> Optional[tuple[object, ...]]:
@@ -858,6 +1025,7 @@ class ScreenRecorder:
             except OSError:
                 pass
 
+        self._wayland_joined_segment_paths = list(segments)
         if not segments:
             console.print("[red]No finalized Wayland video segments were found.[/red]")
             return False
@@ -973,6 +1141,8 @@ class ScreenRecorder:
                 if self._audio_recorder:
                     self._audio_recorder.pause()
                 now = time.perf_counter()
+                audio_wall_start = now if wayland else 0.0
+                audio_start = self._audio_elapsed() if wayland else 0.0
                 pause_duration = now - self._pause_start
                 self._pause_offset += pause_duration
                 self._is_paused = False
@@ -980,21 +1150,29 @@ class ScreenRecorder:
                 # timeline so pause/resume does not create duplicated frames.
                 if not wayland:
                     self._capture_start_time += pause_duration
-                if wayland and not self._start_wayland_segment():
-                    # The audio toggle above resumed audio and the public
-                    # state briefly became active.  Roll both back if the
-                    # replacement segment could not be started.
-                    self._pause_offset -= pause_duration
-                    self._pause_start = now
-                    self._is_paused = True
-                    if self._audio_recorder:
-                        self._audio_recorder.pause()
-                    self._error = "Could not restart Wayland video capture."
-                    return
+                if wayland:
+                    video_start = time.perf_counter()
+                    started = self._start_wayland_segment(
+                        video_start=video_start,
+                        audio_wall_start=audio_wall_start,
+                        audio_start=audio_start,
+                    )
+                    if not started:
+                        # The audio toggle above resumed audio and the public
+                        # state briefly became active.  Roll both back if the
+                        # replacement segment could not be started.
+                        self._pause_offset -= pause_duration
+                        self._pause_start = now
+                        self._is_paused = True
+                        if self._audio_recorder:
+                            self._audio_recorder.pause()
+                        self._error = "Could not restart Wayland video capture."
+                        return
             else:
                 self._pause_start = time.perf_counter()
                 self._is_paused = True
                 process = self._wayland_process if wayland else None
+                video_end = time.perf_counter() if wayland else 0.0
                 if process is not None:
                     # Signal first, then stop audio without waiting for the
                     # encoder.  This prevents encoder finalization from adding
@@ -1002,9 +1180,12 @@ class ScreenRecorder:
                     self._signal_wayland_stop(process)
                 if self._audio_recorder:
                     self._audio_recorder.pause()
+                audio_end = self._audio_elapsed() if wayland else 0.0
                 if process is not None:
                     self._wait_wayland_process(process)
                     self._wayland_process = None
+                if wayland:
+                    self._record_wayland_segment_end(video_end, audio_end)
 
     def stop(self) -> Optional[str]:
         """Stop recording and finalize the output file."""
@@ -1060,12 +1241,23 @@ class ScreenRecorder:
                     self._ffmpeg_process.kill()
                 self._ffmpeg_process = None
 
+        audio_end = 0.0
+        if (
+            wayland
+            and self._wayland_current_record is not None
+            and self._audio_recorder
+        ):
+            audio_end = self._audio_elapsed()
+
         # AudioRecorder.stop() handles an already-paused source directly;
         # toggling pause here would briefly restart audio and add samples.
         audio_path: Optional[str] = None
         if self._audio_recorder:
             audio_path = self._audio_recorder.stop()
             self._audio_recorder = None
+
+        if wayland:
+            self._record_wayland_segment_end(stop_time, audio_end)
 
         wayland_finalized = False
         if wayland:
@@ -1094,6 +1286,17 @@ class ScreenRecorder:
                 if audio_path and Path(audio_path).exists():
                     return self._mux_audio(fallback, audio_path)
                 return fallback
+
+        if (
+            wayland
+            and wayland_finalized
+            and audio_path
+            and Path(audio_path).exists()
+            and Path(self._video_only_path).exists()
+            and [record.path for record in self._wayland_segment_records]
+            == self._wayland_joined_segment_paths
+        ):
+            return self._mux_wayland_audio(self._video_only_path, audio_path)
 
         if (
             audio_path
