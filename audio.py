@@ -886,6 +886,20 @@ class AudioRecorder:
             console.print("[yellow]No audio data was captured.[/yellow]")
             return None
 
+        if self.align_source_start_times:
+            # The segment's timeline must describe the WAV that will actually
+            # be muxed.  If one configured source produced no file, using the
+            # missing source's earlier start would trim the remaining audio by
+            # an extra amount and make the video appear delayed.
+            if len(inputs) == 1 and input_starts[0] is not None:
+                self.capture_started_at = input_starts[0]
+            elif len(inputs) == 2 and all(
+                start is not None for start in input_starts
+            ):
+                self.capture_started_at = min(
+                    start for start in input_starts if start is not None
+                )
+
         cmd = ["ffmpeg", "-y"]
         for source in inputs:
             cmd += ["-i", str(source)]

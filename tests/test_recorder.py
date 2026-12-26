@@ -487,6 +487,22 @@ class WaylandSegmentTests(unittest.TestCase):
                 len({audio.output_path for audio in audio_recorders}), 3
             )
 
+    def test_segment_audio_stop_uses_finalized_capture_start(self):
+        recorder = self._recorder("/tmp/out.mp4")
+        record = SimpleNamespace(audio_started_at=99.0)
+        recorder._wayland_current_record = record
+
+        class FinalizedAudio:
+            capture_started_at = 100.0
+
+            def stop(self):
+                return "audio.wav"
+
+        recorder._audio_recorder = FinalizedAudio()
+        self.assertEqual(recorder._stop_wayland_audio_segment(), "audio.wav")
+        self.assertEqual(record.audio_started_at, 100.0)
+        self.assertIsNone(recorder._audio_recorder)
+
     def test_failed_resume_restores_pause_state_and_audio(self):
         with tempfile.TemporaryDirectory() as tmp:
             recorder = self._recorder(Path(tmp) / "recording.mp4")

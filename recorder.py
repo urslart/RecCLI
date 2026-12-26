@@ -315,7 +315,21 @@ class ScreenRecorder:
             return None
         self._audio_recorder = None
         try:
-            return recorder.stop()
+            result = recorder.stop()
+            # Finalization knows which source WAVs actually survived.  Use
+            # that timeline for this segment, especially when one of the two
+            # configured sources produced no audio file.
+            record = self._wayland_current_record
+            capture_started_at = getattr(
+                recorder, "capture_started_at", None
+            )
+            if (
+                result is not None
+                and record is not None
+                and capture_started_at is not None
+            ):
+                record.audio_started_at = capture_started_at
+            return result
         except Exception as e:
             console.print(f"[yellow]Could not finalize segment audio: {e}[/yellow]")
             return None

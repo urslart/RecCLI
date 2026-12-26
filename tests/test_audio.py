@@ -400,6 +400,25 @@ class FinalizeTests(unittest.TestCase):
             self.assertIn("adelay=500:all=1", filter_graph)
             self.assertIn("amix=inputs=2", filter_graph)
 
+    def test_single_remaining_input_uses_its_own_alignment_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = str(Path(tmp) / "out.wav")
+            recorder = audio.AudioRecorder(
+                output,
+                record_system=True,
+                record_mic=True,
+                align_source_start_times=True,
+            )
+            Path(recorder._mic_wav_path).write_bytes(b"RIFFmic")
+            recorder.system_capture_started_at = 99.0
+            recorder.mic_capture_started_at = 100.0
+            recorder.capture_started_at = 99.0
+            with patch.object(
+                audio.subprocess, "run", return_value=self._Result
+            ):
+                recorder._finalize()
+            self.assertEqual(recorder.capture_started_at, 100.0)
+
     def test_default_mixing_preserves_existing_timeline(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = str(Path(tmp) / "out.wav")
