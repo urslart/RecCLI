@@ -323,6 +323,31 @@ class RegionValidationTests(unittest.TestCase):
         self.assertTrue(recorder._validate_region())
 
 
+class _FakeSegmentAudio:
+    def __init__(self, path):
+        self.output_path = str(path)
+        self.started_at = None
+        self.start_calls = 0
+        self.stop_calls = 0
+        self.pause_calls = 0
+
+    def initialize(self):
+        return True
+
+    def start(self):
+        self.start_calls += 1
+        self.started_at = time.perf_counter()
+        return True
+
+    def stop(self):
+        self.stop_calls += 1
+        Path(self.output_path).write_bytes(b"audio")
+        return self.output_path
+
+    def pause(self):
+        self.pause_calls += 1
+
+
 class _FakeWaylandProcess:
     def __init__(self, command):
         self.command = command
@@ -408,18 +433,75 @@ class WaylandSegmentTests(unittest.TestCase):
             self.assertIn("concat", concat_command)
             self.assertIn("copy", concat_command)
 
+    def test_consecutive_pauses_stop_and_replace_audio_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorder = self._recorder(Path(tmp) / "recording.mp4")
+            recorder._wayland_audio_enabled = True
+            initial_audio = _FakeSegmentAudio(Path(tmp) / "audio0.wav")
+            initial_audio.start()
+            recorder._audio_recorder = initial_audio
+            audio_recorders = [initial_audio]
+
+            def audio_factory(index):
+                audio = _FakeSegmentAudio(Path(tmp) / f"audio{index}.wav")
+                audio_recorders.append(audio)
+                return audio
+
+            processes = []
+            with (
+                patch(
+                    "recorder.subprocess.Popen",
+                    side_effect=self._popen_factory(processes),
+                ),
+                patch("recorder.time.sleep", return_value=None),
+                patch.object(
+                    recorder,
+                    "_new_wayland_audio_recorder",
+                    side_effect=audio_factory,
+                ),
+                patch.object(recorder, "_get_video_duration", return_value="1.0"),
+            ):
+                self.assertTrue(
+                    recorder._start_wayland_segment(
+                        audio_path=initial_audio.output_path,
+                        audio_started_at=initial_audio.started_at,
+                    )
+                )
+                recorder.pause()
+                self.assertEqual(initial_audio.stop_calls, 1)
+                self.assertIsNone(recorder._audio_recorder)
+
+                recorder.pause()
+                self.assertEqual(len(audio_recorders), 2)
+                self.assertEqual(audio_recorders[1].start_calls, 1)
+                self.assertEqual(initial_audio.pause_calls, 0)
+
+                recorder.pause()
+                self.assertEqual(audio_recorders[1].stop_calls, 1)
+                self.assertIsNone(recorder._audio_recorder)
+                recorder.pause()
+                self.assertEqual(len(audio_recorders), 3)
+                self.assertEqual(audio_recorders[2].start_calls, 1)
+
+            self.assertEqual(
+                len({audio.output_path for audio in audio_recorders}), 3
+            )
+
     def test_failed_resume_restores_pause_state_and_audio(self):
         with tempfile.TemporaryDirectory() as tmp:
             recorder = self._recorder(Path(tmp) / "recording.mp4")
             recorder._wayland_segments = ["previous-segment.mp4"]
+            recorder._wayland_audio_enabled = True
             recorder._is_paused = True
             recorder._pause_start = 10.0
             recorder._pause_offset = 2.0
-            audio_states = []
-            recorder._audio_recorder = SimpleNamespace(
-                pause=lambda: audio_states.append(recorder.is_paused)
-            )
+            new_audio = _FakeSegmentAudio(Path(tmp) / "new_audio.wav")
             with (
+                patch.object(
+                    recorder,
+                    "_new_wayland_audio_recorder",
+                    return_value=new_audio,
+                ),
                 patch.object(
                     recorder, "_start_wayland_segment", return_value=False
                 ),
@@ -430,7 +512,10 @@ class WaylandSegmentTests(unittest.TestCase):
             self.assertTrue(recorder.is_paused)
             self.assertEqual(recorder._pause_offset, 2.0)
             self.assertEqual(recorder._pause_start, 15.0)
-            self.assertEqual(len(audio_states), 2)
+            self.assertEqual(new_audio.start_calls, 1)
+            self.assertEqual(new_audio.stop_calls, 1)
+            self.assertEqual(new_audio.pause_calls, 0)
+            self.assertIsNone(recorder._audio_recorder)
             self.assertIn("Could not restart", recorder.error)
 
     def test_stop_while_paused_finalizes_the_last_segment(self):
@@ -462,24 +547,70 @@ class WaylandAudioSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out.mp4"
             video = Path(tmp) / "video.mp4"
-            audio = Path(tmp) / "audio.wav"
+            first_audio = Path(tmp) / "audio0.wav"
+            second_audio = Path(tmp) / "audio1.wav"
             video.write_bytes(b"video")
-            audio.write_bytes(b"audio")
+            first_audio.write_bytes(b"audio0")
+            second_audio.write_bytes(b"audio1")
             recorder = ScreenRecorder(Config(), str(output))
-            recorder._wayland_segment_records = [
+            records = [
                 SimpleNamespace(
                     duration=1.0,
-                    audio_start=0.0,
-                    audio_end=1.0,
                     video_start=0.0,
                     audio_wall_start=0.5,
+                    audio_started_at=0.5,
                 ),
                 SimpleNamespace(
                     duration=1.0,
-                    audio_start=1.0,
-                    audio_end=2.0,
                     video_start=2.25,
                     audio_wall_start=2.0,
+                    audio_started_at=2.0,
+                ),
+            ]
+            recorder._wayland_segment_records = records
+
+            def run(command, **kwargs):
+                Path(command[-1]).write_bytes(b"av")
+                return SimpleNamespace(returncode=0, stderr="")
+
+            with patch("recorder.subprocess.run", side_effect=run) as run_mock:
+                self.assertEqual(
+                    recorder._mux_wayland_segment_audio(
+                        str(video),
+                        [str(first_audio), str(second_audio)],
+                        records,
+                    ),
+                    str(output),
+                )
+
+            command = run_mock.call_args[0][0]
+            filter_graph = command[command.index("-filter_complex") + 1]
+            self.assertIn("adelay=500:all=1", filter_graph)
+            self.assertIn("atrim=start=0.250000", filter_graph)
+            self.assertIn("concat=n=2:v=0:a=1", filter_graph)
+            self.assertEqual(command[command.index("-t") + 1], "2.000000")
+            self.assertTrue(output.exists())
+
+    def test_missing_segment_audio_becomes_silence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out.mp4"
+            video = Path(tmp) / "video.mp4"
+            audio = Path(tmp) / "audio0.wav"
+            video.write_bytes(b"video")
+            audio.write_bytes(b"audio")
+            recorder = ScreenRecorder(Config(), str(output))
+            records = [
+                SimpleNamespace(
+                    duration=1.0,
+                    video_start=0.0,
+                    audio_wall_start=0.0,
+                    audio_started_at=0.0,
+                ),
+                SimpleNamespace(
+                    duration=1.0,
+                    video_start=1.0,
+                    audio_wall_start=1.0,
+                    audio_started_at=1.0,
                 ),
             ]
 
@@ -488,19 +619,14 @@ class WaylandAudioSyncTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stderr="")
 
             with patch("recorder.subprocess.run", side_effect=run) as run_mock:
-                self.assertEqual(
-                    recorder._mux_wayland_audio(str(video), str(audio)),
-                    str(output),
+                recorder._mux_wayland_segment_audio(
+                    str(video), [str(audio), None], records
                 )
 
             command = run_mock.call_args[0][0]
             filter_graph = command[command.index("-filter_complex") + 1]
-            self.assertIn("asplit=2", filter_graph)
-            self.assertIn("adelay=500:all=1", filter_graph)
-            self.assertIn("atrim=start=0.250000", filter_graph)
+            self.assertIn("anullsrc", filter_graph)
             self.assertIn("concat=n=2:v=0:a=1", filter_graph)
-            self.assertEqual(command[command.index("-t") + 1], "2.000000")
-            self.assertTrue(output.exists())
 
 
 if __name__ == "__main__":

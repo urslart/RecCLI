@@ -263,6 +263,9 @@ class AudioRecorder:
         self._mic_wav_path = str(Path(output_path).with_suffix(".mic.wav"))
 
         self.started_at: Optional[float] = None
+        # Set by wait_for_capture() when the first audio block is observable.
+        # This is used for Wayland segment alignment; X11 keeps started_at.
+        self.capture_started_at: Optional[float] = None
         self._start_time: float = 0.0
         self._pause_offset: float = 0.0
         self._pause_start: float = 0.0
@@ -398,6 +401,7 @@ class AudioRecorder:
         self._stopped_streams = []
         self._error = None
         self.started_at = None
+        self.capture_started_at = None
 
         try:
             if self.record_system and self._pw_monitor:
@@ -562,6 +566,65 @@ class AudioRecorder:
                 self._start_stream(stream)
             self._stopped_streams = []
             self._set_pipewire_paused(False)
+
+    @staticmethod
+    def _wav_has_audio(path: str) -> bool:
+        """Return whether a WAV file has data beyond its RIFF headers."""
+        try:
+            with open(path, "rb") as source:
+                header = source.read(4096)
+            if (
+                len(header) < 12
+                or header[:4] != b"RIFF"
+                or header[8:12] != b"WAVE"
+            ):
+                return False
+            offset = 12
+            while offset + 8 <= len(header):
+                chunk_size = int.from_bytes(
+                    header[offset + 4 : offset + 8], "little"
+                )
+                if header[offset : offset + 4] == b"data":
+                    return Path(path).stat().st_size > offset + 8
+                offset += 8 + chunk_size + (chunk_size & 1)
+            return False
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _writer_has_frames(writer: object) -> bool:
+        return bool(getattr(writer, "frames_written", 0))
+
+    def wait_for_capture(self, timeout: float = 2.0) -> Optional[float]:
+        """Wait for the first observable audio block and timestamp it.
+
+        PipeWire can take time to open a monitor and flush its first WAV
+        block.  The returned timestamp describes observed capture readiness,
+        rather than an arbitrary fixed startup correction.
+        """
+        if self.capture_started_at is not None:
+            return self.capture_started_at
+        if not self._is_recording:
+            return None
+        deadline = time.perf_counter() + max(0.0, timeout)
+        while True:
+            source_checks = []
+            if self.record_system and self._system_writer is None:
+                source_checks.append(self._wav_has_audio(self._pw_wav_path))
+            if self._system_writer is not None:
+                source_checks.append(
+                    self._writer_has_frames(self._system_writer)
+                )
+            if self._mic_writer is not None:
+                source_checks.append(self._writer_has_frames(self._mic_writer))
+            if source_checks and all(source_checks):
+                self.capture_started_at = time.perf_counter()
+                return self.capture_started_at
+            if self._pw_process is not None and self._pw_process.poll() is not None:
+                return None
+            if time.perf_counter() >= deadline:
+                return None
+            time.sleep(0.01)
 
     @property
     def is_paused(self) -> bool:

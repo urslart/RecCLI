@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -190,6 +191,43 @@ class PauseAndElapsedTests(unittest.TestCase):
 
         self.assertEqual(stream.start_calls, 0)
         self.assertEqual(stream.close_calls, 1)
+
+
+class CaptureReadinessTests(unittest.TestCase):
+    def test_wav_data_is_observable_after_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "capture.wav")
+            with wave.open(path, "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(48000)
+                self.assertFalse(audio.AudioRecorder._wav_has_audio(path))
+                output.writeframes(b"\0\0")
+            self.assertTrue(audio.AudioRecorder._wav_has_audio(path))
+
+    def test_wait_for_capture_uses_observed_block_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "capture.wav")
+            with wave.open(path, "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(48000)
+                output.writeframes(b"\0\0")
+            recorder = audio.AudioRecorder(path, record_system=True)
+            recorder._is_recording = True
+            recorder._pw_wav_path = path
+            observed = recorder.wait_for_capture(timeout=0)
+            self.assertIsNotNone(observed)
+            self.assertEqual(recorder.capture_started_at, observed)
+
+    def test_wait_for_capture_times_out_without_audio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorder = audio.AudioRecorder(
+                str(Path(tmp) / "missing.wav"), record_system=True
+            )
+            recorder._is_recording = True
+            self.assertIsNone(recorder.wait_for_capture(timeout=0))
+            self.assertIsNone(recorder.capture_started_at)
 
 
 class WavWriterTests(unittest.TestCase):
